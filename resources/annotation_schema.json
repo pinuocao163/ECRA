@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ECRA structured annotation",
+  "type": "object",
+  "required": ["label", "confidence", "rationale", "appraisal", "modality_hint"],
+  "additionalProperties": false,
+  "properties": {
+    "label": {
+      "type": "string",
+      "enum": [
+        "happy", "sad", "neutral", "angry", "excited", "frustrated",
+        "surprise", "fear", "sadness", "joy", "disgust", "anger"
+      ]
+    },
+    "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+    "rationale": {"type": "string"},
+    "appraisal": {
+      "type": "object",
+      "required": ["valence", "arousal", "dominance", "certainty"],
+      "additionalProperties": false,
+      "properties": {
+        "valence": {"type": "number", "minimum": -1, "maximum": 1},
+        "arousal": {"type": "number", "minimum": -1, "maximum": 1},
+        "dominance": {"type": "number", "minimum": -1, "maximum": 1},
+        "certainty": {"type": "number", "minimum": -1, "maximum": 1}
+      }
+    },
+    "modality_hint": {
+      "type": "object",
+      "required": ["text", "audio", "visual"],
+      "additionalProperties": false,
+      "properties": {
+        "text": {"type": "number", "minimum": 0, "maximum": 1},
+        "audio": {"type": "number", "minimum": 0, "maximum": 1},
+        "visual": {"type": "number", "minimum": 0, "maximum": 1}
+      }
+    }
+  }
+}

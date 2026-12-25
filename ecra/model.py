@@ -1,0 +1,468 @@
+import math
+
+import torch
+import torch.nn as nn
+
+from .data import LABELS
+from .layers import CausalBranch
+
+MODALITIES = ("text", "audio", "visual")
+
+
+def consensus_preserving_step(base_logits, rel_logits, eta, agreement, eps=1e-4):
+    b = base_logits.argmax(dim=-1, keepdim=True)
+    z_b = base_logits.gather(-1, b)
+    m = z_b - base_logits
+    rival_mask = torch.ones_like(m, dtype=torch.bool).scatter_(-1, b, False)
+    min_margin = m.masked_fill(~rival_mask, math.inf).min(dim=-1).values
+    strict_lead = min_margin > 0.0
+
+    r_b = rel_logits.gather(-1, b)
+    d = (rel_logits - r_b) + m
+    pos = rival_mask & (d > 0.0)
+    ratios = torch.where(pos, m / torch.where(pos, d, torch.ones_like(d)), torch.full_like(m, math.inf))
+    eta_star = ratios.min(dim=-1).values
+    cap = torch.where(torch.isfinite(eta_star), (1.0 - eps) * eta_star, eta)
+    apply_mask = agreement.bool() & strict_lead
+    return torch.where(apply_mask, torch.minimum(eta, cap), eta)
+
+
+class ECRA(nn.Module):
+    def __init__(self, config, base_only=False):
+        super().__init__()
+        hidden = config["hidden_dim"]
+        self.classes = len(LABELS[config["dataset"]])
+        self.base_only = base_only
+        self.support_threshold = config["support_threshold"]
+        self.confidence_threshold = config["confidence_threshold"]
+        self.use_admission = config["use_admission"]
+        self.use_residual = config["use_residual"]
+        self.use_support = config["use_support"]
+        self.use_confidence = config["use_confidence"]
+        self.use_vad_hints = config.get("use_vad_hints", True)
+        self.skip_agreements = config.get("skip_agreements", False)
+        self.consensus_preserving = config.get("consensus_preserving", False)
+        self.consensus_eps = config.get("consensus_eps", 1e-4)
+        self.fusion_mode = config.get("fusion_mode", "ecra")
+        self.admission_mode = config.get("admission_mode", "hard")
+        self.admission_temp = config.get("admission_temp", 20.0)
+        self.trust_mode = config.get("trust_mode", "default")
+        self.fixed_cap = config.get("fixed_cap", 0.5)
+        self.logit_kappa = config.get("logit_kappa", 0.5)
+        self.alpha_trust = config.get("alpha_trust", 0.5)
+        self.backbone = config.get("backbone", "base")
+        self.freeze_backbone = config.get("freeze_backbone", False)
+        self.projections = nn.ModuleDict(
+            {m: nn.Linear(config[f"{m}_dim"], hidden, bias=False) for m in MODALITIES}
+        )
+        self.input_dropout = nn.Dropout(config["dropout"])
+        self.position = nn.Embedding(config["max_positions"], hidden)
+        self.speaker = nn.Embedding(
+            config["speakers"] + 1, hidden, padding_idx=config["speakers"]
+        )
+        self.branches = nn.ModuleDict(
+            {
+                f"{m}_{n}": CausalBranch(
+                    hidden,
+                    config["heads"],
+                    config["ff_dim"],
+                    config["layers"],
+                    config["dropout"],
+                )
+                for m in MODALITIES
+                for n in MODALITIES
+            }
+        )
+        self.reductions = nn.ModuleDict(
+            {m: nn.Linear(3 * hidden, hidden) for m in MODALITIES}
+        )
+        self.base_gate = nn.Linear(3 * hidden, 3)
+        if self.backbone == "sdt":
+            self.sdt_branch_gates = nn.ModuleDict(
+                {f"{m}_{n}": nn.Linear(hidden, hidden, bias=False) for m in MODALITIES for n in MODALITIES}
+            )
+            self.sdt_last_gate = nn.Linear(hidden, hidden, bias=False)
+        elif self.backbone == "pcgnet":
+            self.pcgnet_gru = nn.ModuleDict(
+                {
+                    m: nn.GRU(
+                        hidden, hidden, num_layers=1, batch_first=True, bidirectional=False
+                    )
+                    for m in MODALITIES
+                }
+            )
+        self.branch_heads = nn.ModuleDict(
+            {
+                m: nn.Sequential(
+                    nn.ReLU(),
+                    nn.Dropout(config["dropout"]),
+                    nn.Linear(hidden, self.classes),
+                )
+                for m in MODALITIES
+            }
+        )
+        self.classifier = nn.Linear(hidden, self.classes)
+        if not base_only:
+            self.psi = nn.Sequential(
+                nn.Linear(self.classes + 15, hidden), nn.ReLU(), nn.LayerNorm(hidden)
+            )
+            self.source_gate = nn.Linear(4 * hidden, 4)
+            self.hint_gate = nn.Linear(4, 4, bias=False)
+            self.vad_gate = nn.Linear(7, 4, bias=False)
+            self.theta_rho = nn.Parameter(torch.zeros(4))
+            init = config["residual_init"]
+            self.theta_eta = nn.Parameter(torch.tensor(math.log(init / (1 - init))))
+            self.step_gate = nn.Linear(2, 1)
+            nn.init.zeros_(self.step_gate.weight)
+            nn.init.zeros_(self.step_gate.bias)
+            if self.fusion_mode in ("e2e_gate", "e2e_eta_gate"):
+                gate_in = 2 * hidden + 12
+                self.e2e_eta_mlp = nn.Sequential(
+                    nn.Linear(gate_in, 32), nn.GELU(), nn.Linear(32, 1)
+                )
+                nn.init.zeros_(self.e2e_eta_mlp[-1].weight)
+                nn.init.constant_(self.e2e_eta_mlp[-1].bias, math.log(init / (1 - init)))
+                if self.fusion_mode == "e2e_gate":
+                    self.e2e_delta = nn.Linear(2 * hidden, hidden)
+            elif self.fusion_mode == "trust_mlp":
+                self.trust_mod_mlp = nn.Sequential(
+                    nn.Linear(2, 32), nn.GELU(), nn.Linear(32, 1)
+                )
+                nn.init.zeros_(self.trust_mod_mlp[-1].weight)
+                nn.init.zeros_(self.trust_mod_mlp[-1].bias)
+        if self.freeze_backbone:
+            self.set_backbone_frozen(True)
+
+    def train(self, mode=True):
+        super().train(mode)
+        if self.freeze_backbone:
+            self.set_backbone_frozen(True)
+        return self
+
+    def set_backbone_frozen(self, frozen=True):
+        modules = [
+            self.projections,
+            self.position,
+            self.speaker,
+            self.branches,
+            self.reductions,
+            self.base_gate,
+            self.branch_heads,
+            self.classifier,
+        ]
+        if hasattr(self, "sdt_branch_gates"):
+            modules.extend([self.sdt_branch_gates, self.sdt_last_gate])
+        if hasattr(self, "pcgnet_gru"):
+            modules.append(self.pcgnet_gru)
+        for mod in modules:
+            for p in mod.parameters():
+                p.requires_grad = not frozen
+            if frozen:
+                mod.eval()
+
+    def encode(self, batch):
+        mask = batch["mask"]
+        length = mask.size(1)
+        positions = self.position(torch.arange(length, device=mask.device)).unsqueeze(0)
+        speakers = self.speaker(batch["speaker"])
+        embedded = {
+            m: self.input_dropout(self.projections[m](batch[m]) + positions + speakers)
+            for m in MODALITIES
+        }
+        future = torch.ones(length, length, dtype=torch.bool, device=mask.device).triu(1)
+        blocked = future.unsqueeze(0) | ~mask.unsqueeze(1)
+        if self.backbone == "pcgnet":
+            states = []
+            for m in MODALITIES:
+                h_seq, _ = self.pcgnet_gru[m](embedded[m])
+                states.append(h_seq)
+            stacked = torch.stack(states, dim=-2)
+            mu = torch.softmax(self.base_gate(torch.cat(states, dim=-1)), dim=-1)
+            h_base = (mu.unsqueeze(-1) * stacked).sum(dim=-2)
+            return states, stacked, mu, h_base
+
+        if self.backbone == "sdt":
+            states = []
+            for m in MODALITIES:
+                gated = [
+                    torch.sigmoid(self.sdt_branch_gates[f"{m}_{n}"](b_out)) * b_out
+                    for n in MODALITIES
+                    for b_out in (self.branches[f"{m}_{n}"](embedded[m], embedded[n], blocked),)
+                ]
+                states.append(self.reductions[m](torch.cat(gated, dim=-1)))
+            stacked = torch.stack(states, dim=-2)
+            coord_scores = torch.stack([self.sdt_last_gate(s) for s in states], dim=-2)
+            coord_w = torch.softmax(coord_scores, dim=-2)
+            h_base = (coord_w * stacked).sum(dim=-2)
+            mu = coord_w.mean(dim=-1)
+            return states, stacked, mu, h_base
+
+        states = [
+            self.reductions[m](
+                torch.cat(
+                    [
+                        self.branches[f"{m}_{n}"](embedded[m], embedded[n], blocked)
+                        for n in MODALITIES
+                    ],
+                    dim=-1,
+                )
+            )
+            for m in MODALITIES
+        ]
+        stacked = torch.stack(states, dim=-2)
+        mu = torch.softmax(self.base_gate(torch.cat(states, dim=-1)), dim=-1)
+        return states, stacked, mu, (mu.unsqueeze(-1) * stacked).sum(dim=-2)
+
+    def unpack(self, cognitive):
+        c = self.classes
+        return dict(
+            prior=cognitive[..., :c],
+            appraisal=cognitive[..., c : c + 4],
+            hints=cognitive[..., c + 4 : c + 7],
+            gamma=cognitive[..., c + 7],
+            support_fields=cognitive[..., c + 8 : c + 12],
+            cues=cognitive[..., c + 12 : c + 15],
+        )
+
+    def support(self, support_fields):
+        return (torch.softmax(self.theta_rho, dim=0) * support_fields).sum(dim=-1)
+
+    def admit(self, rho, gamma, valid):
+        hard = valid.bool()
+        if self.use_admission:
+            if self.use_support:
+                hard = hard & rho.ge(self.support_threshold)
+            if self.use_confidence:
+                hard = hard & gamma.ge(self.confidence_threshold)
+        if self.admission_mode == "hard" or not self.use_admission:
+            return hard, hard.float()
+        soft = valid.float()
+        if self.use_support:
+            soft = soft * torch.sigmoid(self.admission_temp * (rho - self.support_threshold))
+        if self.use_confidence:
+            soft = soft * torch.sigmoid(self.admission_temp * (gamma - self.confidence_threshold))
+        if self.admission_mode == "soft":
+            return soft.ge(0.5), soft
+        if self.admission_mode == "straight_through":
+            gate = soft + (hard.float() - soft).detach()
+            return hard, gate
+        raise ValueError(f"Unknown admission_mode: {self.admission_mode}")
+
+    def _uniform_peak_prior(self, llm_label, peak=0.5):
+        other = (1.0 - peak) / max(self.classes - 1, 1)
+        prior = torch.full(
+            llm_label.shape + (self.classes,),
+            other,
+            dtype=torch.float,
+            device=llm_label.device,
+        )
+        prior.scatter_(-1, llm_label.unsqueeze(-1), peak)
+        return prior
+
+    def forward(self, batch):
+        states, stacked, mu, h_base = self.encode(batch)
+        out = dict(
+            mu=mu,
+            h_base=h_base,
+            base_logits=self.classifier(h_base),
+            branch_logits={
+                m: self.branch_heads[m](state) for m, state in zip(MODALITIES, states)
+            },
+        )
+        if self.base_only:
+            out.update(logits=out["base_logits"], h_final=h_base)
+            return out
+
+        fields = self.unpack(batch["cognitive"])
+        base_logits = out["base_logits"]
+        base_pred = base_logits.argmax(dim=-1)
+        llm_label = fields["prior"].argmax(dim=-1)
+        agreement = base_pred.eq(llm_label)
+
+        prior_eff = (
+            fields["prior"]
+            if self.use_confidence
+            else self._uniform_peak_prior(llm_label, peak=0.5)
+        )
+        gamma = fields["gamma"] if self.use_confidence else torch.ones_like(fields["gamma"])
+        gamma_feat = (
+            fields["gamma"] if self.use_confidence else torch.zeros_like(fields["gamma"])
+        )
+        support_feat = (
+            fields["support_fields"]
+            if self.use_support
+            else torch.zeros_like(fields["support_fields"])
+        )
+        rho = (
+            self.support(fields["support_fields"])
+            if self.use_support
+            else torch.ones_like(fields["gamma"])
+        )
+        rho_feat = rho if self.use_support else torch.zeros_like(fields["gamma"])
+        appraisal_feat = (
+            fields["appraisal"]
+            if self.use_vad_hints
+            else torch.zeros_like(fields["appraisal"])
+        )
+        hints_feat = (
+            fields["hints"] if self.use_vad_hints else torch.zeros_like(fields["hints"])
+        )
+        cues_feat = (
+            fields["cues"] if self.use_vad_hints else torch.zeros_like(fields["cues"])
+        )
+        fields_eff = dict(
+            prior=prior_eff,
+            appraisal=appraisal_feat,
+            hints=hints_feat,
+            gamma=gamma,
+            support_fields=support_feat,
+            cues=cues_feat,
+        )
+
+        if self.trust_mode == "continuous":
+            tau = batch["valid"].float() * rho * gamma
+        elif self.use_support and self.use_confidence:
+            tau = gamma * (1.0 - self.alpha_trust + self.alpha_trust * rho)
+        elif self.use_support:
+            tau = rho
+        elif self.use_confidence:
+            tau = gamma
+        else:
+            tau = torch.ones_like(fields["gamma"])
+
+        admitted, admit_gate = self.admit(rho, gamma, batch["valid"])
+        if self.skip_agreements:
+            admitted = admitted & ~agreement
+            admit_gate = admit_gate * (~agreement).float()
+
+        if self.fusion_mode == "logit_fusion":
+            log_llm = prior_eff.clamp(min=1e-12).log()
+            eta = admit_gate * self.logit_kappa * tau
+            if self.consensus_preserving:
+                eta = consensus_preserving_step(
+                    base_logits, log_llm, eta, agreement, eps=self.consensus_eps
+                )
+            logits = (1.0 - eta.unsqueeze(-1)) * base_logits + eta.unsqueeze(-1) * log_llm
+            out.update(
+                logits=logits,
+                rel_logits=log_llm,
+                h_final=h_base,
+                h_rel=h_base,
+                delta=torch.zeros_like(h_base),
+                eta=eta,
+                xi=torch.full_like(eta, self.logit_kappa),
+                tau=tau,
+                rho=rho,
+                gamma=gamma,
+                admitted=admitted,
+                agreement=agreement,
+                llm_label=llm_label,
+                fields=fields_eff,
+            )
+            return out
+
+        cognitive_in = torch.cat(
+            [
+                prior_eff,
+                appraisal_feat,
+                hints_feat,
+                gamma_feat.unsqueeze(-1),
+                support_feat,
+                cues_feat,
+            ],
+            dim=-1,
+        )
+        h_c = self.psi(cognitive_in)
+        o = self.source_gate(torch.cat(states + [h_c], dim=-1))
+        b = self.hint_gate(
+            torch.cat([hints_feat, tau.unsqueeze(-1)], dim=-1)
+        ) + self.vad_gate(torch.cat([appraisal_feat, cues_feat], dim=-1))
+        blocked = torch.zeros_like(o, dtype=torch.bool)
+        blocked[..., 3] = ~admitted
+        beta = torch.softmax((o + b).masked_fill(blocked, -math.inf), dim=-1)
+        if self.fusion_mode == "e2e_gate":
+            delta = torch.tanh(self.e2e_delta(torch.cat([h_base, h_c], dim=-1)))
+            h_rel = h_base + delta
+        else:
+            h_rel = (
+                beta[..., :3].unsqueeze(-1) * stacked
+            ).sum(dim=-2) + beta[..., 3:] * h_c
+            delta = h_rel - h_base
+        rel_logits = self.classifier(h_rel)
+
+        if self.fusion_mode in ("e2e_gate", "e2e_eta_gate"):
+            gate_feat = torch.cat(
+                [
+                    h_base,
+                    h_c,
+                    rho_feat.unsqueeze(-1),
+                    gamma_feat.unsqueeze(-1),
+                    hints_feat,
+                    appraisal_feat,
+                    cues_feat,
+                ],
+                dim=-1,
+            )
+            xi = torch.sigmoid(self.e2e_eta_mlp(gate_feat)).squeeze(-1)
+            eta = admit_gate * xi
+        elif self.fusion_mode == "trust_mlp":
+            xi = torch.sigmoid(self.theta_eta) * (
+                0.5
+                + 0.5
+                * torch.sigmoid(
+                    self.trust_mod_mlp(torch.stack([gamma_feat, rho_feat], dim=-1)).squeeze(-1)
+                )
+            )
+            eta = admit_gate * tau * xi
+        elif self.fusion_mode == "no_trust_scaling":
+            xi = torch.sigmoid(self.theta_eta) * (
+                0.5
+                + 0.5
+                * torch.sigmoid(
+                    self.step_gate(torch.stack([gamma_feat, rho_feat], dim=-1)).squeeze(-1)
+                )
+            )
+            eta = admit_gate * xi
+        elif self.fusion_mode == "fixed_cap":
+            xi = torch.sigmoid(self.theta_eta) * (
+                0.5
+                + 0.5
+                * torch.sigmoid(
+                    self.step_gate(torch.stack([gamma_feat, rho_feat], dim=-1)).squeeze(-1)
+                )
+            )
+            eta = admit_gate * torch.clamp(tau * xi, max=self.fixed_cap)
+        else:
+            xi = torch.sigmoid(self.theta_eta) * (
+                0.5
+                + 0.5
+                * torch.sigmoid(
+                    self.step_gate(torch.stack([gamma_feat, rho_feat], dim=-1)).squeeze(-1)
+                )
+            )
+            eta = admit_gate * tau * xi
+
+        if self.consensus_preserving and self.use_residual:
+            eta = consensus_preserving_step(
+                base_logits, rel_logits, eta, agreement, eps=self.consensus_eps
+            )
+
+        h_final = h_base + eta.unsqueeze(-1) * delta if self.use_residual else h_rel
+        out.update(
+            logits=self.classifier(h_final),
+            rel_logits=rel_logits,
+            h_final=h_final,
+            h_rel=h_rel,
+            delta=delta,
+            beta=beta,
+            eta=eta,
+            xi=xi,
+            tau=tau,
+            rho=rho,
+            gamma=gamma,
+            admitted=admitted,
+            agreement=agreement,
+            llm_label=llm_label,
+            fields=fields_eff,
+        )
+        return out

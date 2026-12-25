@@ -1,0 +1,14 @@
+Choose exactly one emotion label from: {labels}.
+Return only one JSON object with keys label, confidence, rationale, appraisal, modality_hint.
+confidence is label-correctness confidence in [0,1]. appraisal contains valence, arousal, dominance, certainty in [-1,1]. certainty is signed affective certainty: negative means hesitation or uncertainty, zero means indeterminate, positive means increasing affective certainty. modality_hint contains nonnegative text, audio, visual weights summing to one.
+Use VAD to separate confusing pairs such as {pairs}.
+Use retrieved examples to calibrate label boundaries and modality reliability. Do not copy labels blindly.
+Retrieved labeled examples from training dialogues:
+{examples}
+
+Audio-visual statistics order: audio mean absolute value, SD, maximum absolute value, mean absolute change; then the same four statistics for visual features. These are feature statistics, not direct emotion measurements.
+Current audio-visual statistics: {statistics}
+
+Causal dialogue context ending at the target utterance:
+{context}
+Predict the emotion of the last utterance only. Do not use markdown or extra text.

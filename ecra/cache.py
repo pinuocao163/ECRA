@@ -1,0 +1,413 @@
+from collections import Counter
+import copy
+import json
+import math
+import re
+
+import numpy as np
+import torch
+from scipy.optimize import minimize_scalar
+from sklearn.metrics import roc_auc_score
+from sklearn.model_selection import KFold
+
+from .data import LABELS, RESOURCES
+
+FIELD_DEFAULTS = json.loads((RESOURCES / "field_defaults.json").read_text(encoding="utf-8"))
+CLASS_DEFAULTS = {
+    label: (values["appraisal"], values["modality_hint"])
+    for label, values in FIELD_DEFAULTS["class_defaults"].items()
+}
+LABEL_ALIASES = FIELD_DEFAULTS["label_aliases"]
+APPRAISAL_KEYS = ("valence", "arousal", "dominance", "certainty")
+HINT_KEYS = ("text", "audio", "visual")
+
+
+def read_jsonl(path):
+    with open(path, encoding="utf-8") as handle:
+        return [json.loads(line) for line in handle if line.strip()]
+
+
+def write_jsonl(path, records):
+    with open(path, "w", encoding="utf-8") as handle:
+        for record in records:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def finite_number(value):
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def normalize_label(value, labels):
+    value = "" if value is None else str(value).strip().lower()
+    if value in labels:
+        return value
+    mapped = LABEL_ALIASES.get(value)
+    return mapped if mapped in labels else None
+
+
+def read_object(text):
+    text = text.strip()
+    candidates = [text]
+    if "{" in text and "}" in text:
+        candidates.append(text[text.find("{") : text.rfind("}") + 1])
+    for mode, candidate in zip(("json", "braces"), candidates):
+        try:
+            value = json.loads(candidate)
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            return value, mode
+    return {}, "flat"
+
+
+def read_flat(text):
+    fields = {}
+    for key in ("label", "confidence"):
+        match = re.search(
+            r"[\"']?" + key + r"[\"']?\s*[:=]\s*[\"']?([^\n,;}\"']+)", text, flags=re.I
+        )
+        if match:
+            fields[key] = match.group(1).strip()
+    match = re.search(
+        r'"?rationale"?\s*[:=]\s*"((?:[^"\\]|\\.)*)', text, flags=re.I | re.S
+    )
+    if match:
+        fields["rationale"] = match.group(1)
+    return fields
+
+
+def parse_response(text, labels, default_confidence):
+    parsed, mode = read_object(text)
+    for key, value in read_flat(text).items():
+        parsed.setdefault(key, value)
+    label = normalize_label(parsed.get("label"), labels)
+    confidence = finite_number(parsed.get("confidence"))
+    confidence = default_confidence if confidence is None else confidence
+    confidence = min(max(confidence, 0.0), 1.0)
+    fallback_appraisal, fallback_hints = CLASS_DEFAULTS.get(
+        label, ([0.0, 0.0, 0.0, confidence], [1 / 3, 1 / 3, 1 / 3])
+    )
+    appraisal_source = parsed.get("appraisal")
+    appraisal_source = appraisal_source if isinstance(appraisal_source, dict) else {}
+    appraisal = []
+    for key, fallback in zip(APPRAISAL_KEYS, fallback_appraisal):
+        value = finite_number(appraisal_source.get(key))
+        appraisal.append(fallback if value is None else min(max(value, -1.0), 1.0))
+    hint_source = parsed.get("modality_hint")
+    hint_source = hint_source if isinstance(hint_source, dict) else {}
+    hints = []
+    for key, fallback in zip(HINT_KEYS, fallback_hints):
+        value = finite_number(hint_source.get(key))
+        hints.append(fallback if value is None else max(value, 0.0))
+    if sum(hints) <= 0:
+        hints = list(fallback_hints)
+    total = sum(hints)
+    rationale = parsed.get("rationale")
+    return dict(
+        valid=label is not None,
+        label=label,
+        confidence_raw=confidence,
+        appraisal=appraisal,
+        hints=[value / total for value in hints],
+        rationale=rationale if isinstance(rationale, str) else "",
+        parse_mode=mode,
+    )
+
+
+def vad_cues(appraisal):
+    valence, arousal, dominance = appraisal[:3]
+    return [
+        max(valence, 0.0) * arousal,
+        max(-valence, 0.0) * max(-arousal, 0.0),
+        max(-valence, 0.0) * max(arousal, 0.0) * dominance,
+    ]
+
+
+def support_fields(examples, label):
+    scores = [example["score"] for example in examples]
+    mm_scores = [example["multimodal_score"] for example in examples]
+    return [
+        (max(scores) + 1) / 2,
+        (float(np.mean(scores)) + 1) / 2,
+        (float(np.mean(mm_scores)) + 1) / 2,
+        float(np.mean([example["label"] == label for example in examples])),
+    ]
+
+
+def logit(probability):
+    return np.log(probability) - np.log1p(-probability)
+
+
+def fit_temperature(confidence, correct):
+    logits = logit(confidence)
+
+    def objective(log_temperature):
+        scaled = logits / math.exp(log_temperature)
+        return float(np.sum(np.logaddexp(0.0, scaled) - correct * scaled))
+
+    result = minimize_scalar(
+        objective, bounds=(-12, 12), method="bounded", options={"xatol": 1e-10}
+    )
+    return math.exp(result.x)
+
+
+def apply_temperature(confidence, temperature):
+    scaled = logit(confidence) / temperature
+    return 1.0 / (1.0 + np.exp(-scaled))
+
+
+def expected_calibration_error(probability, correct, bins=10):
+    indices = np.minimum((probability * bins).astype(int), bins - 1)
+    error = 0.0
+    for index in range(bins):
+        selected = indices == index
+        if selected.any():
+            error += selected.mean() * abs(
+                probability[selected].mean() - correct[selected].mean()
+            )
+    return float(error)
+
+
+def calibration_report(probability, correct):
+    return dict(
+        records=int(probability.size),
+        ece=expected_calibration_error(probability, correct),
+        brier=float(np.mean((probability - correct) ** 2)),
+        auroc=(
+            float(roc_auc_score(correct, probability))
+            if 0 < correct.sum() < correct.size
+            else None
+        ),
+        label_accuracy=float(correct.mean()),
+    )
+
+
+def calibrate_records(raw_records, features, splits, config):
+    labels = LABELS[config["dataset"]]
+    parsed = []
+    for raw in raw_records:
+        record = parse_response(raw["response"], labels, config["default_confidence"])
+        record.update(vid=raw["vid"], turn_id=raw["turn_id"], split=raw["split"])
+        if record["valid"]:
+            gold = int(features["labels"][raw["vid"]][raw["turn_id"]])
+            record["confidence_in"] = float(
+                np.clip(record["confidence_raw"], 1e-6, 1 - 1e-6)
+            )
+            record["correct"] = float(labels[gold] == record["label"])
+            record["support"] = support_fields(raw["examples"], record["label"])
+            record["cues"] = vad_cues(record["appraisal"])
+            record["examples"] = raw["examples"]
+        parsed.append(record)
+
+    train_vids = np.asarray(splits["train"])
+    fold_of = {}
+    temperatures = []
+    valid_train = [r for r in parsed if r["valid"] and r["split"] == "train"]
+    folds = KFold(5, shuffle=True, random_state=config["fold_seed"]).split(train_vids)
+    for fold, (fit_index, held_index) in enumerate(folds):
+        fit_vids = set(train_vids[fit_index].tolist())
+        for vid in train_vids[held_index].tolist():
+            fold_of[vid] = fold
+        fit_records = [r for r in valid_train if r["vid"] in fit_vids]
+        temperatures.append(
+            fit_temperature(
+                np.asarray([r["confidence_in"] for r in fit_records]),
+                np.asarray([r["correct"] for r in fit_records]),
+            )
+        )
+
+    for record in parsed:
+        if not record["valid"]:
+            continue
+        values = [
+            float(apply_temperature(np.asarray(record["confidence_in"]), temperature))
+            for temperature in temperatures
+        ]
+        record["confidence_mean"] = float(np.mean(values))
+        if record["split"] == "train":
+            record["confidence_oof"] = values[fold_of[record["vid"]]]
+            record["confidence"] = record["confidence_oof"]
+        else:
+            record["confidence"] = record["confidence_mean"]
+
+    report = dict(temperatures=temperatures, splits={})
+    for split in ("train", "val", "test"):
+        selected = [r for r in parsed if r["valid"] and r["split"] == split]
+        correct = np.asarray([r["correct"] for r in selected])
+        report["splits"][split] = dict(
+            raw=calibration_report(
+                np.asarray([r["confidence_in"] for r in selected]), correct
+            ),
+            calibrated=calibration_report(
+                np.asarray([r["confidence"] for r in selected]), correct
+            ),
+            invalid=sum(1 for r in parsed if not r["valid"] and r["split"] == split),
+            parse_modes={
+                mode: sum(
+                    1 for r in parsed if r["split"] == split and r["parse_mode"] == mode
+                )
+                for mode in ("json", "braces", "flat")
+            },
+        )
+    return parsed, report
+
+
+def cognitive_vector(record, labels):
+    classes = len(labels)
+    gamma = record["confidence"]
+    clipped = max(gamma, 1 / classes + 1e-6)
+    prior = [(1 - clipped) / (classes - 1)] * classes
+    prior[labels.index(record["label"])] = clipped
+    return (
+        prior
+        + record["appraisal"]
+        + record["hints"]
+        + [gamma]
+        + record["support"]
+        + record["cues"]
+    )
+
+
+def load_cache(path, features, config):
+    labels = LABELS[config["dataset"]]
+    dimension = len(labels) + 15
+    cache = {}
+    for vid, sentences in features["sentences"].items():
+        cache[vid] = dict(
+            cognitive=torch.zeros(len(sentences), dimension),
+            valid=torch.zeros(len(sentences)),
+        )
+    for record in read_jsonl(path):
+        if record["valid"]:
+            cache[record["vid"]]["cognitive"][record["turn_id"]] = torch.tensor(
+                cognitive_vector(record, labels), dtype=torch.float
+            )
+            cache[record["vid"]]["valid"][record["turn_id"]] = 1.0
+    if config["shuffle_cache"]:
+        shuffle_records(cache, config["split_seed"])
+    return cache
+
+
+def shuffle_records(cache, seed):
+    vids = sorted(cache)
+    cognitive = torch.cat([cache[vid]["cognitive"] for vid in vids])
+    valid = torch.cat([cache[vid]["valid"] for vid in vids])
+    order = torch.randperm(valid.size(0), generator=torch.Generator().manual_seed(seed))
+    source = torch.empty_like(order)
+    source[order] = order.roll(-1)
+    cognitive, valid = cognitive[source], valid[source]
+    start = 0
+    for vid in vids:
+        length = cache[vid]["valid"].size(0)
+        cache[vid]["cognitive"] = cognitive[start : start + length]
+        cache[vid]["valid"] = valid[start : start + length]
+        start += length
+
+
+def recompute_support_with_bank(records, retrieval):
+    updated = []
+    for record in records:
+        rec = copy.deepcopy(record)
+        if rec.get("valid"):
+            _, _, examples = retrieval.retrieve(rec["vid"], rec["turn_id"])
+            rec["support"] = support_fields(examples, rec["label"])
+            rec["examples"] = examples
+        updated.append(rec)
+    return updated
+
+
+def corrupt_cache_records(
+    records,
+    features,
+    dataset,
+    mode="evidence_aligned",
+    fraction=0.3,
+    seed=2026,
+    target_splits=("test",),
+    donor_split="train",
+    target_ids=None,
+):
+    if mode not in ("label_only", "consistent", "evidence_aligned"):
+        raise ValueError(f"Unknown corruption mode: {mode}")
+    labels = LABELS[dataset]
+    rng = np.random.RandomState(seed)
+    out = [copy.deepcopy(r) for r in records]
+
+    donors = {lbl: [] for lbl in labels}
+    for r in records:
+        if r.get("valid") and r.get("split") == donor_split:
+            gold_idx = int(features["labels"][r["vid"]][r["turn_id"]])
+            if labels[gold_idx] == r.get("label"):
+                donors[r["label"]].append(r)
+
+    if target_ids is not None:
+        selected = set(target_ids)
+        chosen_indices = [
+            i
+            for i, r in enumerate(out)
+            if r.get("valid") and (r["vid"], r["turn_id"]) in selected
+        ]
+    else:
+        candidates = [
+            i
+            for i, r in enumerate(out)
+            if r.get("valid") and (target_splits is None or r.get("split") in target_splits)
+        ]
+        k = int(round(fraction * len(candidates)))
+        chosen_indices = (
+            rng.choice(candidates, size=k, replace=False).tolist() if k > 0 else []
+        )
+
+    for idx in chosen_indices:
+        rec = out[idx]
+        gold_idx = int(features["labels"][rec["vid"]][rec["turn_id"]])
+        gold_label = labels[gold_idx]
+        non_gold = [lbl for lbl in labels if lbl != gold_label]
+        examples = rec.get("examples") or []
+
+        if mode == "evidence_aligned" and examples:
+            counts = Counter()
+            first_rank = {}
+            for rank, ex in enumerate(examples):
+                lbl = ex.get("label")
+                if lbl in non_gold:
+                    counts[lbl] += 1
+                    first_rank.setdefault(lbl, rank)
+            if counts:
+                new_label = min(counts.keys(), key=lambda lbl: (-counts[lbl], first_rank[lbl]))
+            else:
+                new_label = str(rng.choice(non_gold))
+        else:
+            new_label = str(rng.choice(non_gold))
+
+        rec["label"] = new_label
+        rec["correct"] = 0.0
+        rec["corrupted"] = True
+        if mode in ("label_only", "evidence_aligned"):
+            rec["confidence_raw"] = 0.95
+            rec["confidence_in"] = 0.95
+            rec["confidence"] = 0.95
+        if mode in ("consistent", "evidence_aligned"):
+            pool = donors.get(new_label) or []
+            if pool:
+                donor = pool[int(rng.randint(0, len(pool)))]
+                rec["appraisal"] = list(donor["appraisal"])
+                rec["hints"] = list(donor["hints"])
+                if mode == "consistent":
+                    rec["confidence_raw"] = float(donor.get("confidence_raw", 0.95))
+                    rec["confidence_in"] = float(donor.get("confidence_in", rec["confidence_raw"]))
+                    rec["confidence"] = float(donor.get("confidence", rec["confidence_raw"]))
+            else:
+                fb_app, fb_hints = CLASS_DEFAULTS.get(
+                    new_label, ([0.0, 0.0, 0.0, 0.5], [1 / 3, 1 / 3, 1 / 3])
+                )
+                rec["appraisal"] = list(fb_app)
+                rec["hints"] = list(fb_hints)
+            rec["cues"] = vad_cues(rec["appraisal"])
+        if examples:
+            rec["support"] = support_fields(examples, new_label)
+    return out

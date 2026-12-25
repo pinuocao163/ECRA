@@ -1,0 +1,9 @@
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${ROOT}"
+DATASET="${DATASET:?Set DATASET to iemocap, meld, or m3ed}"
+PYTHON_BIN="${PYTHON_BIN:-python}"
+WORK="${WORK:-outputs/${DATASET}}"
+CONFIG="configs/${DATASET}.json"
+RUN_NAME="${RUN_NAME:-runs}"
+"${PYTHON_BIN}" -m ecra replay --config "${CONFIG}" --work "${WORK}" --name "${RUN_NAME}" --bootstrap-draws 10000

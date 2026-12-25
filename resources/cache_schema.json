@@ -1,0 +1,23 @@
+{
+  "description": "JSONL schema for calibrated annotation cache records produced by `python -m ecra calibrate`.",
+  "fields": {
+    "vid": "string (dialogue ID)",
+    "turn_id": "integer (0-indexed utterance position within the dialogue)",
+    "split": "train | val | test",
+    "valid": "boolean (validity indicator M_i^cache)",
+    "label": "string or null (normalized emotion label from the dataset inventory)",
+    "confidence_raw": "float in [0, 1] (parsed confidence before clipping and calibration)",
+    "confidence_in": "float in [1e-6, 1 - 1e-6] (clipped calibration input; present when valid=true)",
+    "confidence_mean": "float in [0, 1] (mean of 5-fold temperature-scaled probabilities; present when valid=true)",
+    "confidence_oof": "float in [0, 1] (held-out fold calibrated probability; present on valid training records)",
+    "confidence": "float in [0, 1] (calibrated confidence gamma_i used by the model; present when valid=true)",
+    "correct": "float in {0.0, 1.0} (label correctness indicator; present when valid=true)",
+    "appraisal": "array[4] float in [-1, 1] ([valence, arousal, dominance, certainty])",
+    "hints": "array[3] nonnegative float summing to 1 ([text, audio, visual])",
+    "support": "array[4] float in [0, 1] ([top_s, mean_s, mean_s_mm, neighbor_vote_frac]; present when valid=true)",
+    "cues": "array[3] float ([g_pos, g_low, g_ctrl]; present when valid=true)",
+    "examples": "array[K] object (retrieved training examples with vid, turn_id, label, score, text_score, multimodal_score; present when valid=true)",
+    "rationale": "string (free-text justification kept for inspection and never fed to the model)",
+    "parse_mode": "json | braces | flat"
+  }
+}

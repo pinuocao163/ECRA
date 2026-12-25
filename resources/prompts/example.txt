@@ -1,0 +1,3 @@
+Example {index} (gold label: {label}):
+{context}
+Audio-visual statistics: {statistics}
