@@ -99,11 +99,50 @@ def affective_geometry_loss(representations, vad, labels, confusable, temperatur
     return positive + negative
 
 
+def pcgnet_shift_and_contrastive_loss(out, labels, mask, config):
+    """Causal emotion-shift detection and shift-aware contrastive losses for PCGNet."""
+    valid_shift = mask & out["pcgnet_has_prev_same"]
+    zero = out["logits"].sum() * 0.0
+    if not valid_shift.any():
+        return zero, zero
+
+    prev_labels = labels.gather(1, out["pcgnet_prev_same"])
+    shift_targets = (labels != prev_labels).long()
+    shift_loss = F.cross_entropy(
+        out["pcgnet_shift_logits"][valid_shift], shift_targets[valid_shift]
+    )
+
+    reps = out["pcgnet_contrast_repr"][valid_shift]
+    if reps.size(0) < 2:
+        return shift_loss, zero
+    z = F.normalize(reps, dim=-1, eps=1e-12)
+    pattern = 2 * labels[valid_shift] + shift_targets[valid_shift]
+    others = ~torch.eye(z.size(0), dtype=torch.bool, device=z.device)
+    pos = pattern.unsqueeze(0).eq(pattern.unsqueeze(1)) & others
+    if not pos.any():
+        return shift_loss, zero
+    temp = float(config.get("pcgnet_shift_temp", 0.2))
+    sim = (z @ z.t()) / temp
+    log_prob = sim - torch.logsumexp(sim.masked_fill(~others, -math.inf), dim=1, keepdim=True)
+    contrast_loss = -log_prob[pos].sum() / pos.sum().clamp(min=1)
+    return shift_loss, contrast_loss
+
+
 def total_loss(out, batch, config, confusable, class_vad_prototypes=None):
     mask = batch["mask"]
     cls, uni, sd = supervised_loss(out, batch["label"], mask, config)
     parts = dict(cls=cls, uni=uni, sd=sd)
     loss = cls + config["lambda_uni"] * uni + config["lambda_sd"] * sd
+    if "pcgnet_shift_logits" in out:
+        shift_loss, shift_con = pcgnet_shift_and_contrastive_loss(
+            out, batch["label"], mask, config
+        )
+        parts.update(shift=shift_loss, shift_con=shift_con)
+        loss = (
+            loss
+            + float(config.get("lambda_shift", 0.3)) * shift_loss
+            + float(config.get("lambda_shift_con", 0.1)) * shift_con
+        )
     if "fields" not in out:
         return loss, parts
     llm = prior_alignment_loss(out, mask)

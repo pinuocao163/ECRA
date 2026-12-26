@@ -272,21 +272,48 @@ def cognitive_vector(record, labels):
     )
 
 
+def corrupt_cognitive_turn_(cog_row, new_label, n_classes, retrieved_labels=None):
+    """Update a single turn's cognitive vector after replacing its cached LLM label.
+
+    Updates the class prior p^llm (indices 0..C-1) at the same calibrated confidence gamma
+    and, when retrieved neighbor labels are given, updates the neighbor-agreement support
+    field r_4^rho (index C+11). Mutates and returns cog_row.
+    """
+    gamma = float(cog_row[n_classes + 7])
+    clipped = max(gamma, 1.0 / max(n_classes, 1) + 1e-6)
+    other = (1.0 - clipped) / max(n_classes - 1, 1)
+    cog_row[:n_classes] = other
+    cog_row[int(new_label)] = clipped
+    if retrieved_labels:
+        match_frac = float(np.mean([int(lbl) == int(new_label) for lbl in retrieved_labels]))
+        cog_row[n_classes + 11] = match_frac
+    return cog_row
+
+
 def load_cache(path, features, config):
     labels = LABELS[config["dataset"]]
     dimension = len(labels) + 15
+    records = read_jsonl(path)
+    has_sc = any(r.get("self_consistency") is not None for r in records)
     cache = {}
     for vid, sentences in features["sentences"].items():
-        cache[vid] = dict(
+        entry = dict(
             cognitive=torch.zeros(len(sentences), dimension),
             valid=torch.zeros(len(sentences)),
         )
-    for record in read_jsonl(path):
+        if has_sc:
+            entry["self_consistency"] = torch.full((len(sentences),), float("nan"))
+        cache[vid] = entry
+    for record in records:
         if record["valid"]:
             cache[record["vid"]]["cognitive"][record["turn_id"]] = torch.tensor(
                 cognitive_vector(record, labels), dtype=torch.float
             )
             cache[record["vid"]]["valid"][record["turn_id"]] = 1.0
+            if has_sc and record.get("self_consistency") is not None:
+                cache[record["vid"]]["self_consistency"][record["turn_id"]] = float(
+                    record["self_consistency"]
+                )
     if config["shuffle_cache"]:
         shuffle_records(cache, config["split_seed"])
     return cache
@@ -306,6 +333,12 @@ def shuffle_records(cache, seed):
         cache[vid]["cognitive"] = cognitive[start : start + length]
         cache[vid]["valid"] = valid[start : start + length]
         start += length
+
+
+def split_training_halves(train_vids, seed=42):
+    ordered = np.random.RandomState(seed).permutation(list(train_vids)).tolist()
+    mid = len(ordered) // 2
+    return ordered[:mid], ordered[mid:]
 
 
 def recompute_support_with_bank(records, retrieval):

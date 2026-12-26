@@ -8,10 +8,14 @@ import numpy as np
 import torch
 from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, roc_auc_score
 
-from .consensus import consensus_breaking_breakdown
+from .cache import corrupt_cognitive_turn_
+from .consensus import (
+    consensus_breaking_breakdown,
+    recognizer_degradation_sweep,
+)
 from .data import LABELS, class_vad_prototypes, make_loader
 from .losses import total_loss
-from .model import ECRA
+from .model import ECRA, MODALITIES
 
 
 def seed_everything(seed):
@@ -280,6 +284,10 @@ def collect_predictions(model, loader, device):
                     beta = out["beta"][index, turn]
                     effective = (1 - eta) * mu + eta * beta[:3]
                     row["effective_weights"] = effective.tolist() + [eta * float(beta[3])]
+                if "self_consistency" in batch:
+                    sc_val = float(batch["self_consistency"][index, turn])
+                    if np.isfinite(sc_val):
+                        row["self_consistency"] = sc_val
             rows.append(row)
     return rows
 
@@ -400,3 +408,318 @@ def select_admission_thresholds(
             if score > best["weighted_f1"]:
                 best = dict(delta_rho=float(dr), delta_gamma=float(dg), weighted_f1=score)
     return best
+
+
+@torch.no_grad()
+def evaluate_appraisal_hint_permutation(
+    model, features, vids, config, cache, device, n_permutations=10, seed=42
+):
+    """Permute appraisals and hints (with derived cues) among admitted turns sharing an LLM label.
+
+    Matches Appendix E ('Where the proposal breaks a label'): all other fields (LLM label/prior,
+    gamma, support fields, admission, and model weights) stay fixed.
+    """
+    base_rows = collect_predictions(model, make_loader(features, vids, config, cache), device)
+    base_cb = consensus_breaking_breakdown(base_rows)
+    base_q_agree = float(base_cb["agree"]["harm_rate"])
+
+    c = model.classes
+    groups = {}
+    for row in base_rows:
+        if row.get("admitted", False):
+            groups.setdefault(int(row["llm_label"]), []).append((row["vid"], int(row["turn_id"])))
+
+    rng = np.random.RandomState(seed)
+    perm_q_agrees = []
+    perm_harms = []
+    for _ in range(n_permutations):
+        perm_cache = {
+            vid: dict(cognitive=entry["cognitive"].clone(), valid=entry["valid"].clone())
+            for vid, entry in cache.items()
+        }
+        for positions in groups.values():
+            if len(positions) < 2:
+                continue
+            order = rng.permutation(len(positions))
+            orig_app_hints = [
+                cache[v]["cognitive"][t, c : c + 7].clone() for v, t in positions
+            ]
+            orig_cues = [
+                cache[v]["cognitive"][t, c + 12 : c + 15].clone() for v, t in positions
+            ]
+            for dst_idx, src_idx in enumerate(order.tolist()):
+                dv, dt = positions[dst_idx]
+                perm_cache[dv]["cognitive"][dt, c : c + 7] = orig_app_hints[src_idx]
+                perm_cache[dv]["cognitive"][dt, c + 12 : c + 15] = orig_cues[src_idx]
+        perm_rows = collect_predictions(
+            model, make_loader(features, vids, config, perm_cache), device
+        )
+        perm_cb = consensus_breaking_breakdown(perm_rows)
+        perm_q_agrees.append(float(perm_cb["agree"]["harm_rate"]))
+        perm_harms.append(int(perm_cb["agree"]["harms"]))
+
+    mean_perm_q = float(np.mean(perm_q_agrees)) if perm_q_agrees else base_q_agree
+    return dict(
+        n_permutations=int(n_permutations),
+        base_agree_harm_rate_pct=base_q_agree,
+        permuted_agree_harm_rate_pct=mean_perm_q,
+        delta_harms_per_100_correct_agreements=mean_perm_q - base_q_agree,
+        base_agree_harms=int(base_cb["agree"]["harms"]),
+        permuted_agree_harms_mean=float(np.mean(perm_harms)) if perm_harms else float(base_cb["agree"]["harms"]),
+        per_permutation_harm_rates=perm_q_agrees,
+    )
+
+
+@torch.no_grad()
+def run_causal_audit(
+    model, features, vids, config, cache, device, max_dialogues=None, seed=42
+):
+    """Verify strict causal isolation via truncation and future-turn replacement.
+
+    Matches Appendix F ('Causal audit'): truncating or replacing future turns must change
+    no prediction and leave past logits invariant up to numerical tolerance.
+    """
+    model.eval()
+    vids_list = list(vids)
+    if max_dialogues is not None and len(vids_list) > max_dialogues:
+        rng_sel = np.random.RandomState(seed)
+        chosen = rng_sel.choice(len(vids_list), size=max_dialogues, replace=False)
+        vids_list = [vids_list[i] for i in sorted(chosen.tolist())]
+
+    rng = np.random.RandomState(seed)
+    max_delta_trunc = 0.0
+    max_delta_replace = 0.0
+    changed_trunc = 0
+    changed_replace = 0
+    checked_prefixes = 0
+
+    for vid in vids_list:
+        loader = make_loader(features, [vid], config, cache)
+        batch = move_batch(next(iter(loader)), device)
+        length = int(batch["mask"].sum())
+        if length < 2:
+            continue
+        full_out = model(batch)
+        full_logits = full_out["logits"][0, :length]
+        full_preds = full_logits.argmax(dim=-1)
+
+        for cut in range(1, length):
+            checked_prefixes += 1
+            trunc_batch = {
+                k: (v[:, :cut] if torch.is_tensor(v) and v.dim() >= 2 else v)
+                for k, v in batch.items()
+            }
+            trunc_logits = model(trunc_batch)["logits"][0, :cut]
+            diff_t = float((full_logits[:cut] - trunc_logits).abs().max().item())
+            max_delta_trunc = max(max_delta_trunc, diff_t)
+            changed_trunc += int((full_preds[:cut] != trunc_logits.argmax(dim=-1)).sum().item())
+
+            rep_batch = {
+                k: (v.clone() if torch.is_tensor(v) else v) for k, v in batch.items()
+            }
+            for mod in MODALITIES:
+                noise = torch.tensor(
+                    rng.randn(*rep_batch[mod][:, cut:].shape),
+                    dtype=rep_batch[mod].dtype,
+                    device=device,
+                )
+                rep_batch[mod][:, cut:] = rep_batch[mod][:, cut:] + 5.0 * noise
+            rep_batch["speaker"][:, cut:] = (rep_batch["speaker"][:, cut:] + 1) % max(
+                int(config["speakers"]), 1
+            )
+            if "cognitive" in rep_batch:
+                rep_batch["cognitive"][:, cut:] = 0.0
+                rep_batch["valid"][:, cut:] = 0.0
+            rep_logits = model(rep_batch)["logits"][0, :cut]
+            diff_r = float((full_logits[:cut] - rep_logits).abs().max().item())
+            max_delta_replace = max(max_delta_replace, diff_r)
+            changed_replace += int((full_preds[:cut] != rep_logits.argmax(dim=-1)).sum().item())
+
+    max_delta = max(max_delta_trunc, max_delta_replace)
+    changed = changed_trunc + changed_replace
+    return dict(
+        n_dialogues=len(vids_list),
+        n_prefixes_checked=checked_prefixes,
+        max_abs_delta_logit=float(max_delta),
+        max_abs_delta_truncation=float(max_delta_trunc),
+        max_abs_delta_replacement=float(max_delta_replace),
+        n_changed_predictions=int(changed),
+        passed=(changed == 0 and max_delta < 1e-4),
+    )
+
+
+@torch.no_grad()
+def _cache_encoded_batches(model, features, vids, config, cache, device):
+    """Encode dialogue batches once so degradation sweeps only re-run the fusion head."""
+    model.eval()
+    loader = make_loader(features, vids, config, cache)
+    encoded_batches = []
+    rows = []
+    weights = model.classifier.weight.detach()
+    flat_offset = 0
+
+    for batch in loader:
+        batch = move_batch(batch, device)
+        states, stacked, mu, h_base, _ = model.encode_with_aux(batch)
+        base_logits = model.classifier(h_base)
+        fused_clean = model.fuse_from_encoded(
+            states,
+            stacked,
+            h_base,
+            base_logits,
+            batch["cognitive"],
+            batch["valid"],
+        )
+        positions = batch["mask"].nonzero(as_tuple=False)
+        flat_indices = []
+        base_probs = torch.softmax(base_logits, dim=-1)
+        top = base_logits.topk(2, dim=-1).values
+        margin = top[..., 0] - top[..., 1]
+        base_pred = base_logits.argmax(dim=-1)
+        rel_logits = fused_clean["rel_logits"]
+        diff_w = (weights.unsqueeze(0) - weights[base_pred.view(-1)].unsqueeze(1)).norm(dim=-1)
+        diff_w = diff_w.max(dim=-1).values.view(base_pred.shape)
+
+        for idx, turn in positions.tolist():
+            flat_indices.append((idx, turn))
+            llm_label = int(fused_clean["fields"]["prior"][idx, turn].argmax())
+            rows.append(
+                dict(
+                    vid=batch["vid"][idx],
+                    series=batch["series"][idx],
+                    turn_id=turn,
+                    label=int(batch["label"][idx, turn]),
+                    prediction=int(fused_clean["logits"][idx, turn].argmax()),
+                    reference_prediction=int(base_pred[idx, turn]),
+                    reference_margin=float(margin[idx, turn]),
+                    base_probs=base_probs[idx, turn].tolist(),
+                    base_logits=base_logits[idx, turn].tolist(),
+                    rel_logits=rel_logits[idx, turn].tolist(),
+                    final_logits=fused_clean["logits"][idx, turn].tolist(),
+                    classifier_norm=float(diff_w[idx, turn]),
+                    valid=bool(batch["valid"][idx, turn]),
+                    llm_label=llm_label,
+                    agreement=(int(base_pred[idx, turn]) == llm_label),
+                    gamma=float(fused_clean["fields"]["gamma"][idx, turn]),
+                    rho=float(fused_clean["rho"][idx, turn]),
+                    tau=float(fused_clean["tau"][idx, turn]),
+                    admitted=bool(fused_clean["admitted"][idx, turn]),
+                    eta=float(fused_clean["eta"][idx, turn]),
+                    xi=float(fused_clean["xi"][idx, turn]),
+                )
+            )
+        encoded_batches.append(
+            dict(
+                states=states,
+                stacked=stacked,
+                h_base=h_base,
+                base_logits=base_logits,
+                cognitive=batch["cognitive"],
+                valid=batch["valid"],
+                admitted=fused_clean["admitted"],
+                positions=flat_indices,
+                start=flat_offset,
+                end=flat_offset + len(flat_indices),
+            )
+        )
+        flat_offset += len(flat_indices)
+    return encoded_batches, rows
+
+
+@torch.no_grad()
+def evaluate_checkpoint_degradation_sweep(
+    model,
+    features,
+    test_vids,
+    val_agree_stats,
+    config,
+    cache,
+    device,
+    val_vids=None,
+    noise_scales=(0.0, 0.5, 1.0, 1.5, 2.0),
+    corruption_rates=None,
+    perturbation_seeds=tuple(range(2026, 2036)),
+    retrieved_labels=None,
+    val_retrieved_labels=None,
+    corruption_target="non_gold",
+    return_draw_predictions=False,
+):
+    """Jointly degrade reference logits and cached LLM labels with full fusion-layer recomputation.
+
+    Unlike logit-only gating replay, replacing cached labels here updates each corrupted turn's
+    class prior p^llm and neighbor-label support fraction r_4^rho, then re-runs the fixed trained
+    fusion head (psi, source_gate, hint_gate, vad_gate, step_gate, classifier) on the fixed
+    admitted set S_ECRA to obtain genuinely recomputed proposals h^rel, steps eta, and fused
+    predictions f_deg.
+    """
+    encoded_test, test_rows = _cache_encoded_batches(
+        model, features, test_vids, config, cache, device
+    )
+    val_rows = None
+    if val_vids is not None:
+        _, val_rows = _cache_encoded_batches(model, features, val_vids, config, cache, device)
+
+    n_classes = model.classes
+
+    def _recompute_fusion(z_deg_np, llm_deg_np, corrupted_indices):
+        corrupted_set = set(int(i) for i in corrupted_indices)
+        n_total = len(test_rows)
+        rel_z_out = np.empty((n_total, n_classes), dtype=np.float64)
+        eta_out = np.empty(n_total, dtype=np.float64)
+        final_z_out = np.empty((n_total, n_classes), dtype=np.float64)
+
+        for eb in encoded_test:
+            cog_mod = eb["cognitive"].clone()
+            z_mod = eb["base_logits"].clone()
+            for local_i, (b_idx, t_idx) in enumerate(eb["positions"]):
+                flat_i = eb["start"] + local_i
+                z_mod[b_idx, t_idx] = torch.as_tensor(
+                    z_deg_np[flat_i], dtype=z_mod.dtype, device=device
+                )
+                if flat_i in corrupted_set:
+                    row = test_rows[flat_i]
+                    neighbors = None
+                    if retrieved_labels is not None:
+                        neighbors = retrieved_labels.get((str(row["vid"]), int(row["turn_id"])))
+                    corrupt_cognitive_turn_(
+                        cog_mod[b_idx, t_idx],
+                        int(llm_deg_np[flat_i]),
+                        n_classes,
+                        retrieved_labels=neighbors,
+                    )
+            fused = model.fuse_from_encoded(
+                eb["states"],
+                eb["stacked"],
+                eb["h_base"],
+                eb["base_logits"],
+                cog_mod,
+                eb["valid"],
+                admitted_override=eb["admitted"],
+                base_logits_override=z_mod,
+            )
+            rel_cpu = fused["rel_logits"].cpu().numpy()
+            eta_cpu = fused["eta"].cpu().numpy()
+            fin_cpu = fused["logits"].cpu().numpy()
+            for local_i, (b_idx, t_idx) in enumerate(eb["positions"]):
+                flat_i = eb["start"] + local_i
+                rel_z_out[flat_i] = rel_cpu[b_idx, t_idx]
+                eta_out[flat_i] = float(eta_cpu[b_idx, t_idx])
+                final_z_out[flat_i] = fin_cpu[b_idx, t_idx]
+        return rel_z_out, eta_out, final_z_out
+
+    return (
+        recognizer_degradation_sweep(
+            test_rows,
+            val_agree_stats,
+            noise_scales=noise_scales,
+            corruption_rates=corruption_rates,
+            perturbation_seeds=perturbation_seeds,
+            val_rows=val_rows,
+            retrieved_labels=retrieved_labels,
+            val_retrieved_labels=val_retrieved_labels,
+            corruption_target=corruption_target,
+            return_draw_predictions=return_draw_predictions,
+            recompute_fn=_recompute_fusion,
+        ),
+        test_rows,
+    )

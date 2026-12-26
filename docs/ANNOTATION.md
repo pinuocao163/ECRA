@@ -1,6 +1,6 @@
 # Structured Annotation Cache
 
-This document specifies the construction of the cached LLM annotations described in Appendix B of the paper: the labeled examples, the complete prompts, the generation settings, the output fields and their ranges, the JSON schema, the parsing and default rules, and the confidence calibration. The prompt templates, the JSON schema, and the field defaults are stored in [`resources/`](../resources) and are read directly by the code.
+This document specifies the construction of the cached LLM annotations described in Appendix F of the paper: the labeled examples, the complete prompts, the generation settings, the output fields and their ranges, the JSON schema, the parsing and default rules, and the confidence calibration. The prompt templates, the JSON schema, and the field defaults are stored in [`resources/`](../resources) and are read directly by the code.
 
 ## Labeled Examples
 
@@ -15,7 +15,7 @@ The evidence bank contains every utterance of the training dialogues together wi
 3. **Combined similarity** is `s = 0.7 · s_text + 0.3 · s_mm`.
 4. Bank utterances from the target's own dialogue are excluded, and the five utterances with the highest combined similarity are retrieved. Ties keep the bank order, which follows the training dialogue order and then the utterance index.
 
-Each retrieved example contributes its causal context, its gold label, and its audio-visual statistics to the prompt. With `s̃ = (s + 1) / 2`, the four evidence-support fields used to compute `ρ_i` in Section 3.6 and Appendix B are the rescaled top combined similarity, the rescaled mean combined similarity of the five examples, the rescaled mean audio-visual similarity of the five examples, and the fraction of retrieved labels equal to the annotated label.
+Each retrieved example contributes its causal context, its gold label, and its audio-visual statistics to the prompt. With `s̃ = (s + 1) / 2`, the four evidence-support fields used to compute `ρ_i` in Section 3.7 and Appendix F are the rescaled top combined similarity, the rescaled mean combined similarity of the five examples, the rescaled mean audio-visual similarity of the five examples, and the fraction of retrieved labels equal to the annotated label.
 
 ## Prompts
 
@@ -112,7 +112,7 @@ Label aliases ([`resources/field_defaults.json`](../resources/field_defaults.jso
 | joyful | joy |
 | frustration | frustrated |
 
-Per-class defaults ([`resources/field_defaults.json`](../resources/field_defaults.json), matching Table 7 in Appendix B):
+Per-class defaults ([`resources/field_defaults.json`](../resources/field_defaults.json), derived from training data as noted in Appendix F):
 
 | Label | Valence | Arousal | Dominance | Certainty | Text hint | Audio hint | Visual hint |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -138,7 +138,7 @@ Calibration uses training labels only.
 1. The training dialogues, in the order stored in `splits.json`, are divided into five folds with `KFold(n_splits=5, shuffle=True, random_state=42)`.
 2. For each fold `f`, a temperature `T_f` is fit on the valid records of the other four folds by minimizing the binary cross-entropy between the label-correctness indicator and `σ(logit(c_in) / T_f)`. The search runs over `log T_f ∈ [−12, 12]` with bounded scalar minimization and tolerance 1e-10.
 3. A training record receives the calibrated probability from the temperature of its own held-out fold. A validation or test record receives the mean of the five calibrated probabilities.
-4. The calibrated value is the confidence γ used by the class prior, trust (Eq. 8), admission (Eq. 7), and loss weights. It is fixed before discriminative training.
+4. The calibrated value is the confidence γ used by the class prior, admission (Eq. 4), trust (Eq. 5), and loss weights (Eq. 11). It is fixed before discriminative training.
 
 `calibration.json` reports the five temperatures and, for each partition, the expected calibration error with ten equal-width bins (a probability of one falls into the last bin), the Brier score, the AUROC of confidence for label correctness, the cached-label accuracy, the number of invalid records, and the number of responses parsed in each mode. Raw values use the clipped calibration input, and calibrated values use γ. Validation and test labels are used only for these measurements.
 

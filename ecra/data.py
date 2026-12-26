@@ -203,6 +203,8 @@ class DialogueDataset(Dataset):
             )
             if cache is not None:
                 item.update(cognitive=cache[vid]["cognitive"], valid=cache[vid]["valid"])
+                if "self_consistency" in cache[vid]:
+                    item["self_consistency"] = cache[vid]["self_consistency"]
             self.items.append(item)
 
     def __len__(self):
@@ -232,6 +234,12 @@ def make_collate(padding_speaker):
                 batch[name] = pad_sequence(
                     [item[name] for item in items], batch_first=True
                 )
+        if "self_consistency" in items[0]:
+            batch["self_consistency"] = pad_sequence(
+                [item["self_consistency"] for item in items],
+                batch_first=True,
+                padding_value=float("nan"),
+            )
         return batch
 
     return collate

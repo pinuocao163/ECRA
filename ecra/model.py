@@ -4,7 +4,12 @@ import torch
 import torch.nn as nn
 
 from .data import LABELS
-from .layers import CausalBranch
+from .layers import (
+    CausalBranch,
+    CausalCrossTaskGraph,
+    CausalPersonaRefinement,
+    causal_speaker_relations,
+)
 
 MODALITIES = ("text", "audio", "visual")
 
@@ -50,7 +55,7 @@ class ECRA(nn.Module):
         self.fixed_cap = config.get("fixed_cap", 0.5)
         self.logit_kappa = config.get("logit_kappa", 0.5)
         self.alpha_trust = config.get("alpha_trust", 0.5)
-        self.backbone = config.get("backbone", "base")
+        self.backbone = config.get("backbone", "sdt")
         self.freeze_backbone = config.get("freeze_backbone", False)
         self.projections = nn.ModuleDict(
             {m: nn.Linear(config[f"{m}_dim"], hidden, bias=False) for m in MODALITIES}
@@ -60,22 +65,23 @@ class ECRA(nn.Module):
         self.speaker = nn.Embedding(
             config["speakers"] + 1, hidden, padding_idx=config["speakers"]
         )
-        self.branches = nn.ModuleDict(
-            {
-                f"{m}_{n}": CausalBranch(
-                    hidden,
-                    config["heads"],
-                    config["ff_dim"],
-                    config["layers"],
-                    config["dropout"],
-                )
-                for m in MODALITIES
-                for n in MODALITIES
-            }
-        )
-        self.reductions = nn.ModuleDict(
-            {m: nn.Linear(3 * hidden, hidden) for m in MODALITIES}
-        )
+        if self.backbone != "pcgnet":
+            self.branches = nn.ModuleDict(
+                {
+                    f"{m}_{n}": CausalBranch(
+                        hidden,
+                        config["heads"],
+                        config["ff_dim"],
+                        config["layers"],
+                        config["dropout"],
+                    )
+                    for m in MODALITIES
+                    for n in MODALITIES
+                }
+            )
+            self.reductions = nn.ModuleDict(
+                {m: nn.Linear(3 * hidden, hidden) for m in MODALITIES}
+            )
         self.base_gate = nn.Linear(3 * hidden, 3)
         if self.backbone == "sdt":
             self.sdt_branch_gates = nn.ModuleDict(
@@ -91,6 +97,20 @@ class ECRA(nn.Module):
                     for m in MODALITIES
                 }
             )
+            self.pcgnet_persona = nn.ModuleDict(
+                {
+                    m: CausalPersonaRefinement(hidden, config["speakers"], config["dropout"])
+                    for m in MODALITIES
+                }
+            )
+            self.pcgnet_graph = CausalCrossTaskGraph(
+                hidden,
+                config["dropout"],
+                layers=config.get("pcgnet_graph_layers", 2),
+                window=config.get("pcgnet_graph_window", 8),
+            )
+            self.pcgnet_shift_head = nn.Linear(hidden, 2)
+            self.pcgnet_contrast_proj = nn.Linear(hidden, hidden)
         self.branch_heads = nn.ModuleDict(
             {
                 m: nn.Sequential(
@@ -144,23 +164,31 @@ class ECRA(nn.Module):
             self.projections,
             self.position,
             self.speaker,
-            self.branches,
-            self.reductions,
             self.base_gate,
             self.branch_heads,
             self.classifier,
         ]
+        if hasattr(self, "branches"):
+            modules.extend([self.branches, self.reductions])
         if hasattr(self, "sdt_branch_gates"):
             modules.extend([self.sdt_branch_gates, self.sdt_last_gate])
         if hasattr(self, "pcgnet_gru"):
-            modules.append(self.pcgnet_gru)
+            modules.extend(
+                [
+                    self.pcgnet_gru,
+                    self.pcgnet_persona,
+                    self.pcgnet_graph,
+                    self.pcgnet_shift_head,
+                    self.pcgnet_contrast_proj,
+                ]
+            )
         for mod in modules:
             for p in mod.parameters():
                 p.requires_grad = not frozen
             if frozen:
                 mod.eval()
 
-    def encode(self, batch):
+    def encode_with_aux(self, batch):
         mask = batch["mask"]
         length = mask.size(1)
         positions = self.position(torch.arange(length, device=mask.device)).unsqueeze(0)
@@ -172,14 +200,26 @@ class ECRA(nn.Module):
         future = torch.ones(length, length, dtype=torch.bool, device=mask.device).triu(1)
         blocked = future.unsqueeze(0) | ~mask.unsqueeze(1)
         if self.backbone == "pcgnet":
+            prev_same, has_prev_same, addr_idx = causal_speaker_relations(
+                batch["speaker"], mask
+            )
             states = []
             for m in MODALITIES:
                 h_seq, _ = self.pcgnet_gru[m](embedded[m])
-                states.append(h_seq)
+                h_ref = self.pcgnet_persona[m](h_seq, batch["speaker"], mask, addr_idx)
+                states.append(h_ref)
             stacked = torch.stack(states, dim=-2)
             mu = torch.softmax(self.base_gate(torch.cat(states, dim=-1)), dim=-1)
-            h_base = (mu.unsqueeze(-1) * stacked).sum(dim=-2)
-            return states, stacked, mu, h_base
+            h_fused = (mu.unsqueeze(-1) * stacked).sum(dim=-2)
+            h_erc, h_esd = self.pcgnet_graph(h_fused, batch["speaker"], mask, prev_same)
+            aux = dict(
+                pcgnet_esd=h_esd,
+                pcgnet_shift_logits=self.pcgnet_shift_head(h_esd),
+                pcgnet_contrast_repr=self.pcgnet_contrast_proj(h_erc),
+                pcgnet_prev_same=prev_same,
+                pcgnet_has_prev_same=has_prev_same,
+            )
+            return states, stacked, mu, h_erc, aux
 
         if self.backbone == "sdt":
             states = []
@@ -195,7 +235,7 @@ class ECRA(nn.Module):
             coord_w = torch.softmax(coord_scores, dim=-2)
             h_base = (coord_w * stacked).sum(dim=-2)
             mu = coord_w.mean(dim=-1)
-            return states, stacked, mu, h_base
+            return states, stacked, mu, h_base, {}
 
         states = [
             self.reductions[m](
@@ -211,7 +251,11 @@ class ECRA(nn.Module):
         ]
         stacked = torch.stack(states, dim=-2)
         mu = torch.softmax(self.base_gate(torch.cat(states, dim=-1)), dim=-1)
-        return states, stacked, mu, (mu.unsqueeze(-1) * stacked).sum(dim=-2)
+        return states, stacked, mu, (mu.unsqueeze(-1) * stacked).sum(dim=-2), {}
+
+    def encode(self, batch):
+        states, stacked, mu, h_base, _ = self.encode_with_aux(batch)
+        return states, stacked, mu, h_base
 
     def unpack(self, cognitive):
         c = self.classes
@@ -259,23 +303,20 @@ class ECRA(nn.Module):
         prior.scatter_(-1, llm_label.unsqueeze(-1), peak)
         return prior
 
-    def forward(self, batch):
-        states, stacked, mu, h_base = self.encode(batch)
-        out = dict(
-            mu=mu,
-            h_base=h_base,
-            base_logits=self.classifier(h_base),
-            branch_logits={
-                m: self.branch_heads[m](state) for m, state in zip(MODALITIES, states)
-            },
-        )
-        if self.base_only:
-            out.update(logits=out["base_logits"], h_final=h_base)
-            return out
-
-        fields = self.unpack(batch["cognitive"])
-        base_logits = out["base_logits"]
-        base_pred = base_logits.argmax(dim=-1)
+    def fuse_from_encoded(
+        self,
+        states,
+        stacked,
+        h_base,
+        base_logits,
+        cognitive,
+        valid,
+        admitted_override=None,
+        base_logits_override=None,
+    ):
+        fields = self.unpack(cognitive)
+        eff_base_logits = base_logits if base_logits_override is None else base_logits_override
+        base_pred = eff_base_logits.argmax(dim=-1)
         llm_label = fields["prior"].argmax(dim=-1)
         agreement = base_pred.eq(llm_label)
 
@@ -320,7 +361,7 @@ class ECRA(nn.Module):
         )
 
         if self.trust_mode == "continuous":
-            tau = batch["valid"].float() * rho * gamma
+            tau = valid.float() * rho * gamma
         elif self.use_support and self.use_confidence:
             tau = gamma * (1.0 - self.alpha_trust + self.alpha_trust * rho)
         elif self.use_support:
@@ -330,20 +371,24 @@ class ECRA(nn.Module):
         else:
             tau = torch.ones_like(fields["gamma"])
 
-        admitted, admit_gate = self.admit(rho, gamma, batch["valid"])
+        if admitted_override is not None:
+            admitted = admitted_override.bool()
+            admit_gate = admitted.float()
+        else:
+            admitted, admit_gate = self.admit(rho, gamma, valid)
         if self.skip_agreements:
             admitted = admitted & ~agreement
             admit_gate = admit_gate * (~agreement).float()
 
         if self.fusion_mode == "logit_fusion":
             log_llm = prior_eff.clamp(min=1e-12).log()
-            eta = admit_gate * self.logit_kappa * tau
+            eta = admit_gate * self.logit_kappa
             if self.consensus_preserving:
                 eta = consensus_preserving_step(
-                    base_logits, log_llm, eta, agreement, eps=self.consensus_eps
+                    eff_base_logits, log_llm, eta, agreement, eps=self.consensus_eps
                 )
-            logits = (1.0 - eta.unsqueeze(-1)) * base_logits + eta.unsqueeze(-1) * log_llm
-            out.update(
+            logits = (1.0 - eta.unsqueeze(-1)) * eff_base_logits + eta.unsqueeze(-1) * log_llm
+            return dict(
                 logits=logits,
                 rel_logits=log_llm,
                 h_final=h_base,
@@ -359,7 +404,6 @@ class ECRA(nn.Module):
                 llm_label=llm_label,
                 fields=fields_eff,
             )
-            return out
 
         cognitive_in = torch.cat(
             [
@@ -444,12 +488,19 @@ class ECRA(nn.Module):
 
         if self.consensus_preserving and self.use_residual:
             eta = consensus_preserving_step(
-                base_logits, rel_logits, eta, agreement, eps=self.consensus_eps
+                eff_base_logits, rel_logits, eta, agreement, eps=self.consensus_eps
             )
 
         h_final = h_base + eta.unsqueeze(-1) * delta if self.use_residual else h_rel
-        out.update(
-            logits=self.classifier(h_final),
+        if base_logits_override is None:
+            logits = self.classifier(h_final)
+        elif self.use_residual:
+            fused = (1.0 - eta.unsqueeze(-1)) * eff_base_logits + eta.unsqueeze(-1) * rel_logits
+            logits = torch.where(admitted.unsqueeze(-1), fused, eff_base_logits)
+        else:
+            logits = torch.where(admitted.unsqueeze(-1), rel_logits, eff_base_logits)
+        return dict(
+            logits=logits,
             rel_logits=rel_logits,
             h_final=h_final,
             h_rel=h_rel,
@@ -464,5 +515,31 @@ class ECRA(nn.Module):
             agreement=agreement,
             llm_label=llm_label,
             fields=fields_eff,
+        )
+
+    def forward(self, batch):
+        states, stacked, mu, h_base, aux = self.encode_with_aux(batch)
+        out = dict(
+            mu=mu,
+            h_base=h_base,
+            base_logits=self.classifier(h_base),
+            branch_logits={
+                m: self.branch_heads[m](state) for m, state in zip(MODALITIES, states)
+            },
+        )
+        out.update(aux)
+        if self.base_only:
+            out.update(logits=out["base_logits"], h_final=h_base)
+            return out
+
+        out.update(
+            self.fuse_from_encoded(
+                states,
+                stacked,
+                h_base,
+                out["base_logits"],
+                batch["cognitive"],
+                batch["valid"],
+            )
         )
         return out
