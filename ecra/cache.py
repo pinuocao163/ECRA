@@ -364,18 +364,19 @@ def corrupt_cache_records(
     donor_split="train",
     target_ids=None,
 ):
-    if mode not in ("label_only", "consistent", "evidence_aligned"):
+    if mode not in ("label_only", "consistent", "evidence_aligned", "evidence_label_only"):
         raise ValueError(f"Unknown corruption mode: {mode}")
     labels = LABELS[dataset]
     rng = np.random.RandomState(seed)
     out = [copy.deepcopy(r) for r in records]
 
     donors = {lbl: [] for lbl in labels}
-    for r in records:
-        if r.get("valid") and r.get("split") == donor_split:
-            gold_idx = int(features["labels"][r["vid"]][r["turn_id"]])
-            if labels[gold_idx] == r.get("label"):
-                donors[r["label"]].append(r)
+    if mode in ("consistent", "evidence_aligned"):
+        for r in records:
+            if r.get("valid") and r.get("split") == donor_split:
+                gold_idx = int(features["labels"][r["vid"]][r["turn_id"]])
+                if labels[gold_idx] == r.get("label"):
+                    donors[r["label"]].append(r)
 
     if target_ids is not None:
         selected = set(target_ids)
@@ -402,7 +403,7 @@ def corrupt_cache_records(
         non_gold = [lbl for lbl in labels if lbl != gold_label]
         examples = rec.get("examples") or []
 
-        if mode == "evidence_aligned" and examples:
+        if mode in ("evidence_aligned", "evidence_label_only") and examples:
             counts = Counter()
             first_rank = {}
             for rank, ex in enumerate(examples):

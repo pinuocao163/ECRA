@@ -1,3 +1,4 @@
+import hashlib
 import json
 import time
 from pathlib import Path
@@ -74,15 +75,30 @@ def respond(
 def generate_annotations(config, work, device, generator=None):
     work = Path(work)
     output = work / "raw_cache.jsonl"
+    prompts = work / "prompts.jsonl"
+    model_path = Path(generator or config["generator"]).resolve()
+    metadata_path = work / "generation.json"
+    metadata = dict(
+        generator=str(model_path),
+        prompts_sha256=hashlib.sha256(prompts.read_bytes()).hexdigest(),
+        max_input_tokens=config["max_input_tokens"],
+        max_new_tokens=config["max_new_tokens"],
+    )
+    if output.exists() and (
+        not metadata_path.exists()
+        or json.loads(metadata_path.read_text(encoding="utf-8")) != metadata
+    ):
+        raise ValueError(f"{output} has different or unknown generation inputs; use a separate work directory")
     done = (
         {(r["vid"], r["turn_id"]) for r in read_jsonl(output)} if output.exists() else set()
     )
     pending = [
-        r for r in read_jsonl(work / "prompts.jsonl") if (r["vid"], r["turn_id"]) not in done
+        r for r in read_jsonl(prompts) if (r["vid"], r["turn_id"]) not in done
     ]
     if not pending:
         return
-    tokenizer, model = load_generator(generator or config["generator"], device)
+    tokenizer, model = load_generator(model_path, device)
+    metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     batch_size = config["generation_batch_size"]
     started = time.time()
     with open(output, "a", encoding="utf-8") as handle:

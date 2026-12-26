@@ -718,7 +718,7 @@ class ArtifactResources(unittest.TestCase):
             self.assertAlmostEqual(sum(hints), 1.0, places=6)
 
     def test_documentation_contains_exact_prompts(self):
-        documentation = (ROOT / "docs" / "ANNOTATION.md").read_text()
+        documentation = (ROOT / "docs" / "ANNOTATION.md").read_text(encoding="utf-8")
         for name in ("system", "user", "example"):
             template = (ROOT / "resources" / "prompts" / f"{name}.txt").read_text().rstrip("\n")
             self.assertIn("```text\n" + template + "\n```", documentation)
@@ -768,6 +768,7 @@ class CommandLine(unittest.TestCase):
         import tempfile
 
         from ecra.cli import command_evaluate, command_train
+        from ecra.cache import read_jsonl
 
         lengths = {f"d{i}": 5 for i in range(8)}
         features = synthetic_features(lengths)
@@ -818,6 +819,14 @@ class CommandLine(unittest.TestCase):
             args.checkpoint, args.split = str(run / "best.pt"), "test"
             command_evaluate(args, config)
             evaluated = json.loads((run / "test_metrics.json").read_text())
+            clean = read_jsonl(run / "test_predictions.jsonl")
+            args.skip_agreements = True
+            command_evaluate(args, config)
+            skipped = read_jsonl(run / "skip_agreements" / "test_predictions.jsonl")
+            self.assertEqual(read_jsonl(run / "test_predictions.jsonl"), clean)
+            for before, after in zip(clean, skipped):
+                expected = before["reference_prediction"] if before["agreement"] else before["prediction"]
+                self.assertEqual(after["prediction"], expected)
         self.assertEqual(trained, evaluated)
 
 
@@ -972,6 +981,88 @@ class ConsensusAndSkipAgreements(unittest.TestCase):
 
 
 class PaperStrictAlignment(unittest.TestCase):
+    def test_oof_rebuilds_retrieval_and_calibration_per_fold(self):
+        import argparse
+        import tempfile
+        from unittest.mock import patch
+
+        from ecra.cache import read_jsonl, write_jsonl
+        from ecra.cli import command_oof
+
+        features = synthetic_features({f"d{i}": 3 for i in range(10)})
+        train = [f"d{i}" for i in range(8)]
+        splits = dict(train=train, val=["d8"], test=["d9"])
+        seen = set()
+
+        def generate(config, fold_work, device, generator):
+            fold = json.loads((fold_work / "splits.json").read_text(encoding="utf-8"))
+            records = read_jsonl(fold_work / "prompts.jsonl")
+            seen.update(fold["test"])
+            self.assertTrue(set(fold["train"]).isdisjoint(fold["test"]))
+            for row in records:
+                self.assertNotEqual(row["vid"], "d9")
+                self.assertTrue(all(e["vid"] in fold["train"] for e in row["examples"]))
+                row["response"] = json.dumps(dict(label=row["examples"][0]["label"], confidence=0.9))
+            write_jsonl(fold_work / "raw_cache.jsonl", records)
+
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            (work / "splits.json").write_text(json.dumps(splits), encoding="utf-8")
+            args = argparse.Namespace(work=work, name=None, base_only=False, seeds=[42], device="cpu")
+            with patch("ecra.cli.load_features", return_value=features), patch("ecra.cli.generate_annotations", side_effect=generate):
+                command_oof(args, dict(small_config(), epochs=1))
+            rows = read_jsonl(work / "runs" / "42" / "oof_predictions.jsonl")
+            for fold in (work / "runs" / "oof_folds").iterdir():
+                cached = read_jsonl(fold / "cache.jsonl")
+                self.assertTrue(all("confidence_oof" not in r for r in cached if r["split"] == "test"))
+            self.assertEqual(seen, set(train))
+            self.assertEqual({(r["vid"], r["turn_id"]) for r in rows}, {(vid, i) for vid in train for i in range(3)})
+            self.assertEqual(len(rows), 24)
+
+    def test_m3ed_visual_pca_is_fitted_on_training_dialogues(self):
+        from ecra.data import prepare_m3ed_visual
+
+        features = synthetic_features({"train": 6, "test": 3})
+        features["series"] = {"train": "series1", "test": "series2"}
+        config = dict(small_config(), dataset="M3ED", visual_dim=2)
+        transformed = prepare_m3ed_visual(features, ["train"], config, require_raw=True)
+        shifted = dict(features, visual=dict(features["visual"], test=features["visual"]["test"] + 100))
+        adjusted = prepare_m3ed_visual(shifted, ["train"], config, require_raw=True)
+        self.assertEqual(transformed["visual"]["test"].shape, (3, 2))
+        np.testing.assert_array_equal(adjusted["visual"]["train"], transformed["visual"]["train"])
+
+    def test_validation_threshold_can_admit_a_previously_rejected_turn(self):
+        from ecra.engine import select_admission_thresholds
+
+        row = dict(label=1, reference_prediction=0, prediction=0, unfiltered_prediction=1,
+                   valid=True, admitted=False, rho=0.5, gamma=0.8)
+        selected = select_admission_thresholds([row], rho_grid=(0.6, 0.5), gamma_grid=(0.8,))
+        self.assertEqual(selected["delta_rho"], 0.5)
+        self.assertEqual(selected["weighted_f1"], 100.0)
+
+    def test_filter_coverage_ranks_turns_before_conditioning_on_reference_correctness(self):
+        from ecra.consensus import filter_replay_analysis
+
+        rows = [dict(vid=str(i), label=0, reference_prediction=b, prediction=f, llm_label=0,
+                     valid=True, gamma=gamma, rho=0.9)
+                for i, (b, f, gamma) in enumerate(((1, 1, 0.99), (0, 0, 0.91), (0, 1, 0.81), (0, 0, 0.7)))]
+        report = filter_replay_analysis([rows], coverages=(0.60,), draws=10)
+        self.assertEqual(report["coverage"]["60%"]["q"], 0.0)
+
+    def test_margin_quartile_resampling_keeps_seeds_of_a_cluster_paired(self):
+        from ecra.consensus import pooled_margin_quartile_analysis
+
+        common = dict(vid="d0", admitted=True, reference_prediction=0, reference_margin=0.1)
+        rows = [dict(common, label=0, prediction=1, llm_label=0),
+                dict(common, label=1, prediction=1, llm_label=1)]
+        report = pooled_margin_quartile_analysis(
+            [rows, rows], [[0.2, 0.4, 0.6]] * 2, draws=10, min_cell=1
+        )
+        first = report["quartiles"][0]
+        self.assertEqual(first["standardized_joint"], dict(estimate=200.0, ci95=[200.0, 200.0]))
+        self.assertEqual(first["combined_net_per_run"]["estimate"], 0.0)
+        self.assertEqual(report["voa_per_run"], dict(estimate=1.0, ci95=[1.0, 1.0]))
+
     def _make_rich_rows(self, n=60, seed=42, base_shift=0.0):
         rng = np.random.RandomState(seed)
         rows = []
@@ -1570,6 +1661,24 @@ class PaperStrictAlignment(unittest.TestCase):
                 "val_pred_delta_acc",
             ):
                 self.assertIn(key, lvl)
+
+    def test_fixed_layer_cache_only_sweep_preserves_fused_predictions(self):
+        from ecra.consensus import odds_and_lambda, recognizer_degradation_sweep
+
+        val = self._make_rich_rows(40, seed=31)
+        test = self._make_rich_rows(60, seed=32)
+        stats = odds_and_lambda(val)["agree"]
+        kwargs = dict(noise_scales=(0, 0), corruption_rates=(0, 1), val_rows=val,
+                      corruption_target="non_cached", perturbation_seeds=(2026,),
+                      return_draw_predictions=True)
+        sweep = recognizer_degradation_sweep(test, stats, **kwargs)
+        clean = sweep["draw_predictions"]["L1"][0][1]
+        self.assertEqual(sweep["draw_predictions"]["L2"][0][1], clean)
+        self.assertNotEqual(sweep["levels"][0]["agree_count"], sweep["levels"][1]["agree_count"])
+        relabeled = [dict(row, label=(row["label"] + 1) % 4) for row in test]
+        rerun = recognizer_degradation_sweep(relabeled, stats, **kwargs)
+        self.assertEqual([r["pred_delta_acc"] for r in sweep["levels"]],
+                         [r["pred_delta_acc"] for r in rerun["levels"]])
 
     def test_conditional_calibration_same_secra_and_brier_bound(self):
         from ecra.consensus import conditional_calibration_audit

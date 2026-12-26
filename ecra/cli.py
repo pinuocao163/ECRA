@@ -38,6 +38,7 @@ from .consensus import (
     paired_multiseed_cluster_bootstrap_metric_diff,
     paired_multiseed_cluster_bootstrap_wf1_diff,
     pooled_break_even_stats,
+    pooled_margin_quartile_analysis,
     pooled_odds_and_lambda,
     recognizer_degradation_sweep,
     replay_policies,
@@ -45,7 +46,7 @@ from .consensus import (
     validation_breakeven_ci,
     validation_check_error_bound,
 )
-from .data import LABELS, load_config, load_features, make_splits
+from .data import LABELS, load_config, load_features, make_splits, prepare_m3ed_visual
 from .engine import (
     evaluate,
     evaluate_appraisal_hint_permutation,
@@ -110,12 +111,19 @@ def _select_bank_vids(splits, config, bank_half="all"):
 def command_prompts(args, config):
     features = load_features(config["features"])
     splits = read_splits(args.work)
+    features = prepare_m3ed_visual(features, splits["train"], config)
+    _write_prompts(
+        features, splits, config, args.work,
+        prompt_variant=getattr(args, "prompt_variant", "original"),
+        bank_half=getattr(args, "bank_half", "all"),
+    )
+
+
+def _write_prompts(features, splits, config, work, prompt_variant="original", bank_half="all"):
     pairs = config["confusable_pairs"]
-    prompt_variant = getattr(args, "prompt_variant", "original")
-    bank_half = getattr(args, "bank_half", "all")
     bank_vids = _select_bank_vids(splits, config, bank_half=bank_half)
     retrieval = DualCueRetrieval(features, bank_vids, config)
-    out_path = Path(args.work) / "prompts.jsonl"
+    out_path = Path(work) / "prompts.jsonl"
     with open(out_path, "w", encoding="utf-8") as handle:
         for split, vids in splits.items():
             for vid in vids:
@@ -141,6 +149,7 @@ def command_prompts(args, config):
 def command_recompute_support(args, config):
     features = load_features(config["features"])
     splits = read_splits(args.work)
+    features = prepare_m3ed_visual(features, splits["train"], config)
     work = Path(args.work)
     cache_path = work / (getattr(args, "cache_file", None) or "cache.jsonl")
     bank_half = getattr(args, "bank_half", "second")
@@ -172,6 +181,7 @@ def command_self_consistency(args, config):
 def command_causal_audit(args, config):
     features = load_features(config["features"])
     splits = read_splits(args.work)
+    features = prepare_m3ed_visual(features, splits["train"], config)
     cache_path = Path(args.work) / (getattr(args, "cache_file", None) or "cache.jsonl")
     directory = run_directory(args)
     if getattr(args, "checkpoint", None):
@@ -185,6 +195,9 @@ def command_causal_audit(args, config):
     if not ckpts:
         raise FileNotFoundError(f"no best.pt checkpoints found under {directory}")
 
+    max_dialogues = getattr(args, "max_dialogues", None)
+    if max_dialogues is None and config["dataset"] == "MELD" and args.split == "test":
+        max_dialogues = 50
     per_seed = []
     for seed, ckpt_path in ckpts:
         state = torch.load(ckpt_path, map_location="cpu", weights_only=False)
@@ -199,8 +212,8 @@ def command_causal_audit(args, config):
             run_cfg,
             cache,
             args.device,
-            max_dialogues=getattr(args, "max_dialogues", None),
-            seed=seed,
+            max_dialogues=max_dialogues,
+            seed=config["split_seed"],
         )
         per_seed.append(dict(seed=seed, **res))
         del model
@@ -229,9 +242,12 @@ def command_causal_audit(args, config):
 
 def command_calibrate(args, config):
     features = load_features(config["features"])
-    work = Path(args.work)
+    _calibrate_work(features, read_splits(args.work), config, Path(args.work))
+
+
+def _calibrate_work(features, splits, config, work):
     records, report = calibrate_records(
-        read_jsonl(work / "raw_cache.jsonl"), features, read_splits(work), config
+        read_jsonl(work / "raw_cache.jsonl"), features, splits, config
     )
     write_jsonl(work / "cache.jsonl", records)
     (work / "calibration.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -241,7 +257,7 @@ def command_calibrate(args, config):
 def command_corrupt(args, config):
     features = load_features(config["features"])
     work = Path(args.work)
-    records = read_jsonl(work / "cache.jsonl")
+    records = read_jsonl(work / (getattr(args, "cache_file", None) or "cache.jsonl"))
     corrupted = corrupt_cache_records(
         records,
         features,
@@ -253,7 +269,7 @@ def command_corrupt(args, config):
         donor_split="train",
     )
     out_name = f"cache_corr_{args.corruption_mode}_{int(round(100 * args.corruption_rate))}_{args.corruption_seed}.jsonl"
-    out_path = work / out_name
+    out_path = Path(args.output) if getattr(args, "output", None) else work / out_name
     write_jsonl(out_path, corrupted)
     print(f"wrote corrupted cache to {out_path}")
 
@@ -261,6 +277,7 @@ def command_corrupt(args, config):
 def command_train(args, config):
     features = load_features(config["features"])
     splits = read_splits(args.work)
+    features = prepare_m3ed_visual(features, splits["train"], config)
     cache_path = Path(args.work) / (getattr(args, "cache_file", None) or "cache.jsonl")
     cache = None if args.base_only else load_cache(cache_path, features, config)
     pairs = [] if args.base_only else config["confusable_pairs"]
@@ -297,48 +314,67 @@ def command_train(args, config):
 def command_oof(args, config):
     features = load_features(config["features"])
     splits = read_splits(args.work)
-    cache_path = Path(args.work) / (getattr(args, "cache_file", None) or "cache.jsonl")
-    cache = load_cache(cache_path, features, config)
+    if getattr(args, "cache_file", None) or config.get("freeze_backbone"):
+        raise ValueError("OOF requires fold-specific caches and a reference trained in each fold")
     train_vids = np.asarray(splits["train"])
-    for seed in args.seeds or config["seeds"]:
-        destination = run_directory(args) / str(seed)
-        destination.mkdir(parents=True, exist_ok=True)
-        oof_rows = []
-        kf = KFold(5, shuffle=True, random_state=config["fold_seed"])
-        for fold, (fit_idx, hold_idx) in enumerate(kf.split(train_vids)):
-            fit_v = train_vids[fit_idx].tolist()
-            hold_v = train_vids[hold_idx].tolist()
+    seeds = args.seeds or config["seeds"]
+    predictions = {seed: [] for seed in seeds}
+    directory = run_directory(args)
+    kf = KFold(5, shuffle=True, random_state=config["fold_seed"])
+    for fold, (fit_idx, hold_idx) in enumerate(kf.split(train_vids)):
+        fold_splits = dict(train=train_vids[fit_idx].tolist(), val=splits["val"],
+                           test=train_vids[hold_idx].tolist())
+        fold_features = prepare_m3ed_visual(features, fold_splits["train"], config, require_raw=True)
+        fold_work = directory / "oof_folds" / str(fold)
+        fold_work.mkdir(parents=True, exist_ok=True)
+        (fold_work / "splits.json").write_text(json.dumps(fold_splits, indent=2), encoding="utf-8")
+        _write_prompts(
+            fold_features, fold_splits, config, fold_work,
+            prompt_variant=getattr(args, "prompt_variant", "original"),
+        )
+        generate_annotations(config, fold_work, args.device, getattr(args, "generator", None))
+        _calibrate_work(fold_features, fold_splits, config, fold_work)
+        cache = load_cache(fold_work / "cache.jsonl", fold_features, config)
+        for seed in seeds:
             model, _ = fit(
-                features,
-                fit_v,
-                splits["val"],
-                config,
-                cache,
-                config["confusable_pairs"],
-                seed,
-                args.device,
-                log_prefix=f"seed {seed} oof fold {fold} ",
+                fold_features, fold_splits["train"], fold_splits["val"], config, cache,
+                config["confusable_pairs"], seed, args.device, log_prefix=f"seed {seed} oof fold {fold} ",
             )
             _, rows = evaluate(
-                model, features, hold_v, config, cache, args.device, name=f"oof_{fold}"
+                model, fold_features, fold_splits["test"], config, cache, args.device, name=f"oof_{fold}"
             )
-            oof_rows.extend(rows)
+            predictions[seed].extend(rows)
             del model
             torch.cuda.empty_cache()
+    for seed, rows in predictions.items():
+        destination = directory / str(seed)
+        destination.mkdir(parents=True, exist_ok=True)
         out_path = destination / "oof_predictions.jsonl"
-        write_jsonl(out_path, oof_rows)
-        print(f"seed {seed}: wrote {len(oof_rows)} OOF predictions to {out_path}")
+        write_jsonl(out_path, rows)
+        print(f"seed {seed}: wrote {len(rows)} OOF predictions to {out_path}")
 
 
 def command_evaluate(args, config):
     state = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     config = dict(state["config"], **{key: config[key] for key in LOCAL_PATHS})
+    skip_at_inference = getattr(args, "skip_agreements", False)
+    if skip_at_inference:
+        if state["base_only"]:
+            raise ValueError("--skip-agreements requires a checkpoint trained with annotations")
+        config["skip_agreements"] = True
     features = load_features(config["features"])
     splits = read_splits(args.work)
+    features = prepare_m3ed_visual(features, splits["train"], config)
     model = ECRA(config, base_only=state["base_only"]).to(args.device)
     model.load_state_dict(state["state"])
     cache_path = Path(args.work) / (getattr(args, "cache_file", None) or "cache.jsonl")
     cache = None if state["base_only"] else load_cache(cache_path, features, config)
+    destination = Path(args.checkpoint).parent
+    if getattr(args, "name", None):
+        destination = run_directory(args) / str(state.get("seed", destination.name))
+    elif skip_at_inference:
+        destination = destination / "skip_agreements"
+    destination.mkdir(parents=True, exist_ok=True)
     metrics, _ = evaluate(
         model,
         features,
@@ -346,7 +382,7 @@ def command_evaluate(args, config):
         config,
         cache,
         args.device,
-        Path(args.checkpoint).parent,
+        destination,
         name=args.split,
     )
     print(
@@ -361,7 +397,13 @@ def command_select_thresholds(args, config):
     if not runs:
         raise FileNotFoundError(f"no val_predictions.jsonl found under {directory}")
     val_rows = [row for path in runs for row in read_jsonl(path / "val_predictions.jsonl")]
-    best = select_admission_thresholds(val_rows)
+    if config["dataset"] == "M3ED":
+        best = select_admission_thresholds(
+            val_rows, rho_grid=(config["support_threshold"],),
+            gamma_grid=(config["confidence_threshold"],),
+        )
+    else:
+        best = select_admission_thresholds(val_rows)
     out_path = directory / "selected_thresholds.json"
     out_path.write_text(json.dumps(best, indent=2), encoding="utf-8")
     print(f"selected delta_rho={best['delta_rho']:.2f}, delta_gamma={best['delta_gamma']:.2f} (val W-F1 {best['weighted_f1']:.2f})")
@@ -441,11 +483,11 @@ def command_replay(args, config):
 
     default_cluster = config.get("cluster_key", "series" if config["dataset"] == "M3ED" else "vid")
     cluster_key = args.cluster_key or default_cluster
-    fallback_oof = directory / str(config["seeds"][0]) / "oof_predictions.jsonl"
 
     reports = []
     test_runs_all = []
     val_runs_all = []
+    margin_cutpoints = []
     skip_runs = []
     default_pred_runs = []
     gate_pred_runs = {lvl: [] for lvl in ("a", "b", "b+", "c", "full")}
@@ -464,15 +506,7 @@ def command_replay(args, config):
         if val_rows is not None:
             val_runs_all.append(val_rows)
         oof_path = path / "oof_predictions.jsonl"
-        train_path = path / "train_predictions.jsonl"
-        if oof_path.exists():
-            gate_train_rows = read_jsonl(oof_path)
-        elif fallback_oof.exists():
-            gate_train_rows = read_jsonl(fallback_oof)
-        elif train_path.exists():
-            gate_train_rows = read_jsonl(train_path)
-        else:
-            gate_train_rows = None
+        gate_train_rows = read_jsonl(oof_path) if oof_path.exists() else None
         seed = int(path.name) if path.name.isdigit() else 42
 
         val_cutpoints = None
@@ -480,6 +514,7 @@ def command_replay(args, config):
             v_margins = [float(r.get("reference_margin", 0.0)) for r in val_rows if r.get("admitted", False)]
             if len(v_margins) >= 4:
                 val_cutpoints = np.quantile(v_margins, [0.25, 0.50, 0.75]).tolist()
+        margin_cutpoints.append(val_cutpoints)
 
         cb = consensus_breaking_breakdown(test_rows)
         pol = replay_policies(test_rows, val_rows=val_rows)
@@ -500,7 +535,8 @@ def command_replay(args, config):
             midpoint_decomposition=midpoint_decomposition(cb["agree"], cb["disagree"]),
             four_quadrant=four_quadrant_outcomes(test_rows),
             disagreement_selection=disagreement_selection_diagnostics(test_rows),
-            margin_quartiles=margin_quartile_analysis(test_rows, cutpoints=val_cutpoints),
+            margin_quartiles=(margin_quartile_analysis(test_rows, cutpoints=val_cutpoints)
+                              if val_cutpoints is not None else None),
             policies=pol,
         )
         if val_rows is not None:
@@ -738,6 +774,11 @@ def command_replay(args, config):
         agg["series_exact_tests"] = series_exact_tests(
             skip_runs, default_pred_runs, cluster_key=effective_cluster
         )
+    if all(cuts is not None for cuts in margin_cutpoints):
+        agg["margin_quartiles"] = pooled_margin_quartile_analysis(
+            test_runs_all, margin_cutpoints, cluster_key=effective_cluster,
+            draws=args.bootstrap_draws, seed=boot_seed,
+        )
     agg_path = directory / "replay_aggregate.json"
     agg_path.write_text(json.dumps(agg, indent=2), encoding="utf-8")
     print(f"wrote replay summary for {len(reports)} seed(s) to {out_path} and {agg_path}")
@@ -816,6 +857,7 @@ def command_permute_fields(args, config):
     directory = run_directory(args)
     features = load_features(config["features"])
     splits = read_splits(args.work)
+    features = prepare_m3ed_visual(features, splits["train"], config)
     cache_path = Path(args.work) / (getattr(args, "cache_file", None) or "cache.jsonl")
     cache = load_cache(cache_path, features, config)
 
@@ -894,13 +936,15 @@ def _load_retrieved_label_map(work, cache_file, dataset):
 
 def command_sweep(args, config):
     directory = run_directory(args)
+    use_checkpoint = getattr(args, "recompute_mode", "logit") == "checkpoint"
+    input_name = "best.pt" if use_checkpoint else "test_predictions.jsonl"
     runs = sorted(
         path
         for path in directory.iterdir()
         if (path / "test_predictions.jsonl").exists() or (path / "best.pt").exists()
     )
-    if not runs:
-        raise FileNotFoundError(f"no seed directories found under {directory}")
+    if not runs or any(not (path / input_name).exists() for path in runs):
+        raise FileNotFoundError(f"sweep requires {input_name} for each seed under {directory}")
     cache_path = Path(args.work) / (getattr(args, "cache_file", None) or "cache.jsonl")
     retrieved_labels = _load_retrieved_label_map(
         args.work, getattr(args, "cache_file", None), config["dataset"]
@@ -908,23 +952,6 @@ def command_sweep(args, config):
     default_cluster = config.get("cluster_key", "series" if config["dataset"] == "M3ED" else "vid")
     cluster_key = args.cluster_key or default_cluster
     perturbation_seeds = tuple(args.perturbation_seeds)
-    recompute_mode = getattr(args, "recompute_mode", "auto")
-
-    all_have_ckpt = all((path / "best.pt").exists() for path in runs)
-    has_features_and_cache = (
-        Path(config["features"]).exists()
-        and (Path(args.work) / "splits.json").exists()
-        and cache_path.exists()
-    )
-    use_checkpoint = False
-    if recompute_mode == "checkpoint":
-        if not (all_have_ckpt and has_features_and_cache):
-            raise FileNotFoundError(
-                "checkpoint recomputation requires best.pt in every seed dir, splits.json, features, and cache.jsonl"
-            )
-        use_checkpoint = True
-    elif recompute_mode == "auto":
-        use_checkpoint = all_have_ckpt and has_features_and_cache
 
     val_runs_all = []
     for path in runs:
@@ -946,6 +973,7 @@ def command_sweep(args, config):
     if use_checkpoint:
         features = load_features(config["features"])
         splits = read_splits(args.work)
+        features = prepare_m3ed_visual(features, splits["train"], config)
         cache = load_cache(cache_path, features, config)
 
     reports = []
@@ -998,6 +1026,7 @@ def command_sweep(args, config):
     agg_levels = []
     n_levels = len(reports[0]["sweep"]["levels"])
     eff_cluster = cluster_key if cluster_key in all_test_rows[0][0] else "vid"
+    mean_test_turns = float(np.mean([len(rows) for rows in all_test_rows]))
     for li in range(n_levels):
         lvl_entries = [r["sweep"]["levels"][li] for r in reports]
         lvl_name = lvl_entries[0]["level"]
@@ -1021,6 +1050,14 @@ def command_sweep(args, config):
         mean_ok = mean_G - mean_W
         mean_B = float(np.mean([e["repairs"] for e in lvl_entries]))
         mean_H = float(np.mean([e["harms"] for e in lvl_entries]))
+        val_G = sum(e["val_agree_count"] for e in lvl_entries)
+        val_correct = sum(e["val_correct_agreements"] for e in lvl_entries)
+        p_val = val_correct / val_G if val_G else None
+        forecast = None
+        if p_val is not None:
+            forecast = forecast_skip_accuracy(
+                pooled_val_ag, mean_G, mean_test_turns, test_agree_acc=p_val
+            )["pred_delta_acc"]
         entry_agg = dict(
             level=lvl_name,
             noise_scale=lvl_entries[0]["noise_scale"],
@@ -1032,9 +1069,11 @@ def command_sweep(args, config):
             p=float(100.0 * mean_ok / mean_G) if mean_G > 0 else 0.0,
             r=float(100.0 * mean_B / mean_W) if mean_W > 0 else 0.0,
             q=float(100.0 * mean_H / mean_ok) if mean_ok > 0 else 0.0,
-            pred_delta_acc=float(np.mean([e["pred_delta_acc"] for e in lvl_entries])),
-            p_val=float(np.mean([e["p_val"] for e in lvl_entries])),
-            val_pred_delta_acc=float(np.mean([e["val_pred_delta_acc"] for e in lvl_entries])),
+            p_val=100.0 * p_val if p_val is not None else None,
+            val_agree_count=val_G,
+            val_correct_agreements=val_correct,
+            pred_delta_acc=forecast,
+            val_pred_delta_acc=forecast,
             obs_delta_acc=float(np.mean([e["obs_delta_acc"] for e in lvl_entries])),
             obs_delta_acc_sd=float(np.mean([e["obs_delta_acc_sd"] for e in lvl_entries])),
             obs_delta_wf1=float(np.mean([e["obs_delta_wf1"] for e in lvl_entries])),
@@ -1052,6 +1091,11 @@ def command_sweep(args, config):
             p_cross = float(a["p"] + t * (b["p"] - a["p"]))
             break
 
+    forecast_errors = [
+        abs(e["val_pred_delta_acc"] - e["obs_delta_acc"])
+        for e in agg_levels if e["val_pred_delta_acc"] is not None
+    ]
+    mae = float(np.mean(forecast_errors)) if forecast_errors else None
     payload = dict(
         per_seed=reports,
         summary=dict(
@@ -1064,14 +1108,13 @@ def command_sweep(args, config):
             val_pooled_agreements=pooled_val_ag,
             val_breakeven_ci95=val_be_ci["ci95"] if val_be_ci is not None else None,
             p_cross_pct=p_cross,
-            mae_pp=float(np.mean([abs(e["pred_delta_acc"] - e["obs_delta_acc"]) for e in agg_levels])),
-            val_mae_pp=float(
-                np.mean([abs(e["val_pred_delta_acc"] - e["obs_delta_acc"]) for e in agg_levels])
-            ),
+            mae_pp=mae,
+            val_mae_pp=mae,
             levels=agg_levels,
         ),
     )
-    out_path = Path(args.output) if getattr(args, "output", None) else directory / "crossover_sweep.json"
+    filename = "crossover_layer_rerun.json" if use_checkpoint else "crossover_sweep.json"
+    out_path = Path(args.output) if getattr(args, "output", None) else directory / filename
     out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     print(
         f"wrote crossover sweep ({payload['summary']['recompute_mode']}) "
@@ -1146,6 +1189,7 @@ def main():
     parser.add_argument("--output")
     parser.add_argument("--seeds", type=int, nargs="+")
     parser.add_argument("--base-only", action="store_true")
+    parser.add_argument("--skip-agreements", action="store_true", help="apply ECRA+Dis. at checkpoint evaluation")
     parser.add_argument("--name")
     parser.add_argument("--checkpoint")
     parser.add_argument("--split", default="test", choices=["train", "val", "test"])
@@ -1163,8 +1207,8 @@ def main():
     parser.add_argument("--permutations", type=int, default=10)
     parser.add_argument(
         "--corruption-mode",
-        default="evidence_aligned",
-        choices=["label_only", "consistent", "evidence_aligned"],
+        default="evidence_label_only",
+        choices=["label_only", "consistent", "evidence_aligned", "evidence_label_only"],
     )
     parser.add_argument("--corruption-rate", type=float, default=0.3)
     parser.add_argument("--corruption-seed", type=int, default=2026)
@@ -1184,8 +1228,9 @@ def main():
     )
     parser.add_argument(
         "--recompute-mode",
-        default="auto",
+        default="logit",
         choices=["auto", "checkpoint", "logit"],
+        help="use fixed clean proposals and steps by default; checkpoint reruns the fusion layer",
     )
     parser.add_argument("--filter-score-key")
     parser.add_argument("--filter-coverage", type=float, default=0.40)

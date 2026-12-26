@@ -20,7 +20,9 @@ run frozen_sdt --set freeze_backbone=true --set "backbone_checkpoint=\"${WORK}/a
 run frozen_sdt_e2e_gate --set freeze_backbone=true --set 'fusion_mode="e2e_gate"' --set "backbone_checkpoint=\"${WORK}/ablations/sdt_standalone\""
 run ecra_dis --set skip_agreements=true
 run consensus_preserving --set consensus_preserving=true
-run consistency_loss --set lambda_con=1.0
+for weight in 0.1 0.3 1.0 3.0; do
+    run "consistency_loss_${weight}" --set "lambda_con=${weight}"
+done
 run e2e_gate --set 'fusion_mode="e2e_gate"'
 run e2e_gate_dis --set 'fusion_mode="e2e_gate"' --set skip_agreements=true
 run e2e_eta_gate --set 'fusion_mode="e2e_eta_gate"'

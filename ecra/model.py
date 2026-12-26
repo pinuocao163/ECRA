@@ -49,6 +49,9 @@ class ECRA(nn.Module):
         self.consensus_preserving = config.get("consensus_preserving", False)
         self.consensus_eps = config.get("consensus_eps", 1e-4)
         self.fusion_mode = config.get("fusion_mode", "ecra")
+        self.e2e_use_cache_fields = (
+            self.fusion_mode == "e2e_gate" and config.get("e2e_use_cache_fields", False)
+        )
         self.admission_mode = config.get("admission_mode", "hard")
         self.admission_temp = config.get("admission_temp", 20.0)
         self.trust_mode = config.get("trust_mode", "default")
@@ -136,14 +139,15 @@ class ECRA(nn.Module):
             nn.init.zeros_(self.step_gate.weight)
             nn.init.zeros_(self.step_gate.bias)
             if self.fusion_mode in ("e2e_gate", "e2e_eta_gate"):
-                gate_in = 2 * hidden + 12
+                gate_in = 2 * hidden + (self.classes + 15 if self.e2e_use_cache_fields else 12)
                 self.e2e_eta_mlp = nn.Sequential(
                     nn.Linear(gate_in, 32), nn.GELU(), nn.Linear(32, 1)
                 )
                 nn.init.zeros_(self.e2e_eta_mlp[-1].weight)
                 nn.init.constant_(self.e2e_eta_mlp[-1].bias, math.log(init / (1 - init)))
                 if self.fusion_mode == "e2e_gate":
-                    self.e2e_delta = nn.Linear(2 * hidden, hidden)
+                    proposal_in = gate_in if self.e2e_use_cache_fields else 2 * hidden
+                    self.e2e_delta = nn.Linear(proposal_in, hidden)
             elif self.fusion_mode == "trust_mlp":
                 self.trust_mod_mlp = nn.Sequential(
                     nn.Linear(2, 32), nn.GELU(), nn.Linear(32, 1)
@@ -425,7 +429,10 @@ class ECRA(nn.Module):
         blocked[..., 3] = ~admitted
         beta = torch.softmax((o + b).masked_fill(blocked, -math.inf), dim=-1)
         if self.fusion_mode == "e2e_gate":
-            delta = torch.tanh(self.e2e_delta(torch.cat([h_base, h_c], dim=-1)))
+            proposal_features = [h_base, h_c]
+            if self.e2e_use_cache_fields:
+                proposal_features.append(cognitive_in)
+            delta = torch.tanh(self.e2e_delta(torch.cat(proposal_features, dim=-1)))
             h_rel = h_base + delta
         else:
             h_rel = (
@@ -435,18 +442,18 @@ class ECRA(nn.Module):
         rel_logits = self.classifier(h_rel)
 
         if self.fusion_mode in ("e2e_gate", "e2e_eta_gate"):
-            gate_feat = torch.cat(
-                [
-                    h_base,
-                    h_c,
+            gate_features = [h_base, h_c]
+            if self.e2e_use_cache_fields:
+                gate_features.append(cognitive_in)
+            else:
+                gate_features.extend([
                     rho_feat.unsqueeze(-1),
                     gamma_feat.unsqueeze(-1),
                     hints_feat,
                     appraisal_feat,
                     cues_feat,
-                ],
-                dim=-1,
-            )
+                ])
+            gate_feat = torch.cat(gate_features, dim=-1)
             xi = torch.sigmoid(self.e2e_eta_mlp(gate_feat)).squeeze(-1)
             eta = admit_gate * xi
         elif self.fusion_mode == "trust_mlp":
@@ -491,7 +498,11 @@ class ECRA(nn.Module):
                 eff_base_logits, rel_logits, eta, agreement, eps=self.consensus_eps
             )
 
-        h_final = h_base + eta.unsqueeze(-1) * delta if self.use_residual else h_rel
+        h_final = (
+            h_base + eta.unsqueeze(-1) * delta
+            if self.use_residual
+            else torch.where(admitted.unsqueeze(-1), h_rel, h_base)
+        )
         if base_logits_override is None:
             logits = self.classifier(h_final)
         elif self.use_residual:
@@ -517,7 +528,7 @@ class ECRA(nn.Module):
             fields=fields_eff,
         )
 
-    def forward(self, batch):
+    def forward(self, batch, replay_admission=False):
         states, stacked, mu, h_base, aux = self.encode_with_aux(batch)
         out = dict(
             mu=mu,
@@ -542,4 +553,10 @@ class ECRA(nn.Module):
                 batch["valid"],
             )
         )
+        if replay_admission:
+            unfiltered = self.fuse_from_encoded(
+                states, stacked, h_base, out["base_logits"], batch["cognitive"],
+                batch["valid"], admitted_override=batch["valid"],
+            )
+            out["unfiltered_logits"] = unfiltered["logits"]
         return out

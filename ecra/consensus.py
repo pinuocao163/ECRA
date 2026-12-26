@@ -335,24 +335,26 @@ def filter_replay_analysis(
     }
     for rows in runs:
         valid_rows = [r for r in rows if r.get("valid", True)]
-        for r in valid_rows:
+        scores = np.asarray([
+            min(float(r.get("gamma", 0.0)) / delta_gamma, float(r.get("rho", 0.0)) / delta_rho)
+            for r in valid_rows
+        ])
+        risk_mask = np.asarray(
+            [int(r["reference_prediction"]) == int(r["label"]) for r in valid_rows], dtype=bool
+        )
+        for r, score in zip(valid_rows, scores):
             ref_pred = int(r["reference_prediction"])
             lbl = int(r["label"])
             pred = int(r["prediction"])
             if ref_pred != lbl and pred == lbl:
                 ag = ref_pred == int(r.get("llm_label", -1))
-                sc = min(
-                    float(r.get("gamma", 0.0)) / delta_gamma,
-                    float(r.get("rho", 0.0)) / delta_rho,
-                )
                 key = "B_agree" if ag else "B_disagree"
                 repairs_acc["all"][key] += 1
-                repairs_acc["admitted" if sc >= 1.0 else "blocked"][key] += 1
+                repairs_acc["admitted" if score >= 1.0 else "blocked"][key] += 1
 
         at_risk = [
             r
-            for r in valid_rows
-            if int(r["reference_prediction"]) == int(r["label"])
+            for r, at_risk in zip(valid_rows, risk_mask) if at_risk
         ]
         if not at_risk:
             continue
@@ -370,16 +372,9 @@ def filter_replay_analysis(
                     ],
                     dtype=bool,
                 ),
-                score=np.asarray(
-                    [
-                        min(
-                            float(r.get("gamma", 0.0)) / delta_gamma,
-                            float(r.get("rho", 0.0)) / delta_rho,
-                        )
-                        for r in at_risk
-                    ],
-                    dtype=float,
-                ),
+                score=scores[risk_mask],
+                all_scores=scores,
+                risk_mask=risk_mask,
             )
         )
     if not parsed:
@@ -475,7 +470,7 @@ def filter_replay_analysis(
     adm_tot = admitted.sum(0)
     blk_tot = blocked.sum(0)
     all_tot = everything.sum(0)
-    n_seeds = len(parsed)
+    n_seeds = len(runs)
 
     points = _contrasts(adm_tot, blk_tot)
     samples = _contrasts(weights @ admitted, weights @ blocked)
@@ -569,9 +564,10 @@ def filter_replay_analysis(
     for coverage in coverages:
         masks = []
         for run in parsed:
-            keep = np.zeros(len(run["score"]), dtype=bool)
-            keep[np.argsort(-run["score"], kind="stable")[: int(round(coverage * len(keep)))]] = True
-            masks.append(keep)
+            scores = run["all_scores"]
+            keep = np.zeros(len(scores), dtype=bool)
+            keep[np.argsort(-scores, kind="stable")[: int(round(coverage * len(keep)))]] = True
+            masks.append(keep[run["risk_mask"]])
         selections[f"{100 * coverage:g}%"] = _cluster_stats(masks)
     selections["thresholds"] = admitted
     for name, stats in selections.items():
@@ -1268,6 +1264,76 @@ def margin_quartile_analysis(rows, cutpoints=None, min_cell=5):
     )
 
 
+def pooled_margin_quartile_analysis(runs, cutpoints, cluster_key="vid", draws=10000, seed=42, min_cell=5):
+    """Compute Figure 3 contrasts with validation cuts and paired cluster resampling."""
+    clusters = sorted({str(row[cluster_key]) for rows in runs for row in rows})
+    cluster_indices = {key: i for i, key in enumerate(clusters)}
+    classes = sorted({row["reference_prediction"] for rows in runs for row in rows})
+    class_indices = {key: i for i, key in enumerate(classes)}
+    # Axes after cluster: quartile, reference class, agreement status, (count, net utility).
+    shape = (len(clusters), 4, len(classes), 2, 2)
+    pooled = np.zeros(shape)
+    joint_cells = np.ones(shape[1:3], dtype=bool)
+    for rows, cuts in zip(runs, cutpoints):
+        admitted = [row for row in rows if row.get("admitted", False)]
+        bins = np.digitize([row["reference_margin"] for row in admitted], cuts)
+        stats = np.zeros(shape)
+        for row, q in zip(admitted, bins):
+            base = row["reference_prediction"]
+            differs = int(base != row["llm_label"])
+            utility = int(row["prediction"] == row["label"]) - int(base == row["label"])
+            stats[cluster_indices[str(row[cluster_key])], q, class_indices[base], differs] += (1, utility)
+        joint_cells &= (stats[..., 0].sum(axis=0) >= min_cell).all(axis=-1)
+        pooled += stats
+
+    resamples = np.random.default_rng(seed).multinomial(
+        len(clusters), np.full(len(clusters), 1.0 / len(clusters)), size=draws
+    )
+    weights = np.vstack([np.ones(len(clusters)), resamples])
+    totals = (weights @ pooled.reshape(len(clusters), -1)).reshape(-1, *shape[1:])
+    by_quartile = totals.sum(axis=2)
+    counts, nets = by_quartile[..., 0], by_quartile[..., 1]
+    joint_counts, joint_nets = totals[..., 0], totals[..., 1]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        rates = 100.0 * nets / counts
+        joint_rates = 100.0 * joint_nets / joint_counts
+
+    def standardize(cell_counts, cell_rates, eligible, axis):
+        included = eligible & (cell_counts > 0).all(axis=-1)
+        sizes = np.where(included, cell_counts.sum(axis=-1), 0.0)
+        gap = np.where(included, cell_rates[..., 1] - cell_rates[..., 0], 0.0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return (gap * sizes).sum(axis=axis) / sizes.sum(axis=axis)
+
+    joint_by_quartile = standardize(joint_counts, joint_rates, joint_cells, axis=-1)
+    overall_joint = standardize(joint_counts, joint_rates, joint_cells, axis=(-1, -2))
+    overall_margin = standardize(counts, rates, True, axis=-1)
+    voa = np.maximum(nets, 0).sum(axis=-1) - np.maximum(nets.sum(axis=-1), 0)
+
+    def estimate(samples):
+        boot = samples[1:][np.isfinite(samples[1:])]
+        return dict(
+            estimate=float(samples[0]) if np.isfinite(samples[0]) else None,
+            ci95=np.percentile(boot, [2.5, 97.5]).tolist() if boot.size else None,
+        )
+
+    return dict(
+        cutpoints=cutpoints,
+        quartiles=[dict(
+            quartile=f"Q{i + 1}",
+            agree_net_per_100=estimate(rates[:, i, 0]),
+            disagree_net_per_100=estimate(rates[:, i, 1]),
+            dis_minus_agree_net_per_100=estimate(rates[:, i, 1] - rates[:, i, 0]),
+            standardized_joint=estimate(joint_by_quartile[:, i]),
+            combined_net_per_run=estimate(nets[:, i, :].sum(axis=-1) / len(runs)),
+            voa_per_run=estimate(voa[:, i] / len(runs)),
+        ) for i in range(4)],
+        standardized_margin=estimate(overall_margin),
+        standardized_joint=estimate(overall_joint),
+        voa_per_run=estimate(voa.sum(axis=-1) / len(runs)),
+    )
+
+
 def _llm_log_prior(rows, n_classes):
     log_llm = np.zeros((len(rows), n_classes), dtype=np.float64)
     for i, r in enumerate(rows):
@@ -1392,14 +1458,7 @@ def replay_policies(rows, val_rows=None, kappa_grid=None, kappa=None, eps=1e-4, 
                     best_k, best_v = float(k), sc_v
             selected_on = "validation"
         else:
-            best_k, best_v = 0.0, -1.0
-            for k in kappa_grid:
-                comb = (1.0 - k) * log_base + k * log_llm
-                pred_k = np.where(admitted, comb.argmax(axis=-1), base)
-                sc = _wf1(labels, pred_k)
-                if sc > best_v:
-                    best_k, best_v = float(k), sc
-            selected_on = "test_fallback"
+            best_k, selected_on = 0.5, "fixed_default"
 
         comb_te = (1.0 - best_k) * log_base + best_k * log_llm
         pred_te = np.where(admitted, comb_te.argmax(axis=-1), base)
@@ -2160,15 +2219,14 @@ def recognizer_degradation_sweep(
 ):
     """Jointly degrade reference logits and cache labels on fixed admitted turns.
 
-    Matches Section 4.3 (Table 4) and Appendix C (Table 11, 'Degrading the inputs'):
+    Implements Table 4 and the fixed-layer controls of Table 11:
     levels L1-L5 pair isotropic Gaussian logit noise sigma_l in {0, 0.5, 1.0, 1.5, 2.0}
     with evidence-aligned cache-label corruption on {0, 10, 20, 35, 50}% of admitted turns,
     averaged over 10 independent perturbation draws (RNG seeds 2026-2035).
 
-    When recompute_fn is supplied (via evaluate_checkpoint_degradation_sweep), replacing a
-    cached label updates p^llm and r_4^rho and re-runs the trained fusion head to recompute
-    h^rel, rel_logits, eta, and f_deg (recompute_mode='checkpoint_full'). Without a
-    checkpoint, falls back to logit-level gating replay (recompute_mode='logit_gate_only').
+    The main protocol holds the clean proposals and steps fixed. Cache label
+    corruption only changes agreement. The separate layer-rerun control supplies
+    recompute_fn to update proposals and steps on the same admitted turns.
     """
     noise_scales = tuple(float(s) for s in noise_scales)
     if corruption_rates is None:
@@ -2180,10 +2238,16 @@ def recognizer_degradation_sweep(
         corruption_rates = tuple(float(c) for c in corruption_rates)
     if len(corruption_rates) != len(noise_scales):
         raise ValueError("corruption_rates must match noise_scales length")
+    if not noise_scales or any(not np.isfinite(s) or s < 0 for s in noise_scales):
+        raise ValueError("noise_scales must contain finite nonnegative values")
+    if any(not 0 <= rate <= 1 for rate in corruption_rates):
+        raise ValueError("corruption_rates must be between 0 and 1")
     if perturbation_seeds is None:
         perturbation_seeds = (int(seed),) if seed is not None else tuple(range(2026, 2036))
     else:
         perturbation_seeds = tuple(int(s) for s in perturbation_seeds)
+    if not perturbation_seeds:
+        raise ValueError("at least one perturbation seed is required")
 
     base_z = np.asarray([r["base_logits"] for r in rows], dtype=np.float64)
     rel_z = np.asarray([r["rel_logits"] for r in rows], dtype=np.float64)
@@ -2191,6 +2255,7 @@ def recognizer_degradation_sweep(
     adm = np.asarray([bool(r.get("admitted", False)) for r in rows], dtype=bool)
     llm = np.asarray([int(r.get("llm_label", -1)) for r in rows], dtype=np.int64)
     labels = np.asarray([r["label"] for r in rows], dtype=np.int64)
+    clean_f = np.asarray([r["prediction"] for r in rows], dtype=np.int64)
     n_classes = int(base_z.shape[-1])
     adm_idx = np.flatnonzero(adm)
     logit_std = float(base_z.std()) if base_z.size else 1.0
@@ -2208,16 +2273,14 @@ def recognizer_degradation_sweep(
         v_ret = val_retrieved_labels if val_retrieved_labels is not None else retrieved_labels
 
     levels = []
-    errors = []
-    sign_ok = 0
     val_errors = []
     val_sign_ok = 0
     draw_predictions = {} if return_draw_predictions else None
 
     for idx, (scale, corr_rate) in enumerate(zip(noise_scales, corruption_rates), start=1):
         draw_G, draw_W, draw_B, draw_H = [], [], [], []
-        draw_pred_dacc, draw_obs_dacc, draw_obs_dwf1 = [], [], []
-        draw_p_val, draw_val_pred_dacc = [], []
+        draw_obs_dacc, draw_obs_dwf1 = [], []
+        val_agreement_count, val_agreement_correct = 0, 0
         level_preds = []
 
         for pseed in perturbation_seeds:
@@ -2241,9 +2304,11 @@ def recognizer_degradation_sweep(
                         corruption_target=corruption_target,
                     )
 
-            if recompute_fn is not None:
+            if recompute_fn is not None and (scale > 0 or chosen_list):
                 _, _, final_z_deg = recompute_fn(z_deg, llm_deg, chosen_list)
                 f_deg = np.where(adm, np.asarray(final_z_deg).argmax(axis=-1), b_deg)
+            elif scale == 0:
+                f_deg = np.where(adm, clean_f, b_deg)
             else:
                 comb = (1.0 - eta[:, None]) * z_deg + eta[:, None] * rel_z
                 f_deg = np.where(adm, comb.argmax(axis=-1), b_deg)
@@ -2252,9 +2317,6 @@ def recognizer_degradation_sweep(
             skip_pred = np.where(agree, b_deg, f_deg)
             st = break_even_stats(labels, b_deg, f_deg, agree)
             wrong_ag = int(np.sum(agree & (b_deg != labels)))
-            fc = forecast_skip_accuracy(
-                val_agree_stats, st["count"], len(labels), test_agree_acc=st["ref_acc"] / 100.0
-            )
             obs_dacc = float(100.0 * (accuracy_score(labels, skip_pred) - accuracy_score(labels, f_deg)))
             obs_dwf1 = float(_wf1(labels, skip_pred) - _wf1(labels, f_deg))
 
@@ -2262,41 +2324,33 @@ def recognizer_degradation_sweep(
             draw_W.append(wrong_ag)
             draw_B.append(st["repairs"])
             draw_H.append(st["harms"])
-            draw_pred_dacc.append(fc["pred_delta_acc"])
             draw_obs_dacc.append(obs_dacc)
             draw_obs_dwf1.append(obs_dwf1)
             if return_draw_predictions:
                 level_preds.append((skip_pred.tolist(), f_deg.tolist()))
 
             if has_val:
-                v_unit_noise = rng.randn(*v_base_z.shape)
+                val_rng = np.random.RandomState(pseed)
+                v_unit_noise = val_rng.randn(*v_base_z.shape)
                 vz_deg = v_base_z + scale * v_logit_std * v_unit_noise
                 vb_deg = vz_deg.argmax(axis=-1)
                 v_llm_deg = v_llm.copy()
                 vk_corr = int(round(corr_rate * len(v_adm_idx)))
                 if vk_corr > 0 and len(v_adm_idx) > 0:
-                    v_chosen = rng.choice(
+                    v_chosen = val_rng.choice(
                         v_adm_idx, size=min(vk_corr, len(v_adm_idx)), replace=False
                     )
                     for ci in v_chosen.tolist():
                         v_llm_deg[ci] = _evidence_aligned_replacement_label(
                             val_rows[ci],
                             n_classes,
-                            rng,
+                            val_rng,
                             retrieved_labels=v_ret,
                             corruption_target=corruption_target,
                         )
                 v_agree = v_adm & (vb_deg == v_llm_deg)
-                p_val = (
-                    float(100.0 * (vb_deg[v_agree] == v_labels[v_agree]).mean())
-                    if v_agree.any()
-                    else 0.0
-                )
-                v_fc = forecast_skip_accuracy(
-                    val_agree_stats, st["count"], len(labels), test_agree_acc=p_val / 100.0
-                )
-                draw_p_val.append(p_val)
-                draw_val_pred_dacc.append(v_fc["pred_delta_acc"])
+                val_agreement_count += int(v_agree.sum())
+                val_agreement_correct += int((v_agree & (vb_deg == v_labels)).sum())
 
         sum_G = float(np.sum(draw_G))
         sum_W = float(np.sum(draw_W))
@@ -2307,7 +2361,6 @@ def recognizer_degradation_sweep(
         pooled_r = float(100.0 * sum_B / sum_W) if sum_W > 0 else 0.0
         pooled_q = float(100.0 * sum_H / sum_ok) if sum_ok > 0 else 0.0
 
-        mean_pred_dacc = float(np.mean(draw_pred_dacc))
         mean_obs_dacc = float(np.mean(draw_obs_dacc))
         mean_obs_dwf1 = float(np.mean(draw_obs_dwf1))
         sd_obs_dacc = (
@@ -2320,10 +2373,6 @@ def recognizer_degradation_sweep(
             if len(draw_obs_dwf1) <= 1 or len(set(draw_obs_dwf1)) == 1
             else float(np.std(draw_obs_dwf1, ddof=1))
         )
-        errors.append(abs(mean_pred_dacc - mean_obs_dacc))
-        if (mean_pred_dacc >= 0 and mean_obs_dacc >= 0) or (mean_pred_dacc < 0 and mean_obs_dacc < 0):
-            sign_ok += 1
-
         level_name = f"L{idx}"
         level_entry = dict(
             level=level_name,
@@ -2336,20 +2385,25 @@ def recognizer_degradation_sweep(
             p=pooled_p,
             r=pooled_r,
             q=pooled_q,
-            pred_delta_acc=mean_pred_dacc,
             obs_delta_acc=mean_obs_dacc,
             obs_delta_acc_sd=sd_obs_dacc,
             obs_delta_wf1=mean_obs_dwf1,
             obs_delta_wf1_sd=sd_obs_dwf1,
         )
         if has_val:
-            mean_p_val = float(np.mean(draw_p_val))
-            mean_val_pred = float(np.mean(draw_val_pred_dacc))
-            val_errors.append(abs(mean_val_pred - mean_obs_dacc))
-            if (mean_val_pred >= 0 and mean_obs_dacc >= 0) or (mean_val_pred < 0 and mean_obs_dacc < 0):
-                val_sign_ok += 1
-            level_entry["p_val"] = mean_p_val
-            level_entry["val_pred_delta_acc"] = mean_val_pred
+            level_entry["val_agree_count"] = val_agreement_count
+            level_entry["val_correct_agreements"] = val_agreement_correct
+            level_entry["p_val"] = None
+            level_entry["val_pred_delta_acc"] = None
+            if val_agreement_count:
+                p_val = val_agreement_correct / val_agreement_count
+                forecast = forecast_skip_accuracy(
+                    val_agree_stats, level_entry["agree_count"], len(labels), test_agree_acc=p_val
+                )["pred_delta_acc"]
+                level_entry.update(p_val=100.0 * p_val, val_pred_delta_acc=forecast)
+                val_errors.append(abs(forecast - mean_obs_dacc))
+                val_sign_ok += int((forecast >= 0) == (mean_obs_dacc >= 0))
+            level_entry["pred_delta_acc"] = level_entry["val_pred_delta_acc"]
         levels.append(level_entry)
         if return_draw_predictions:
             draw_predictions[level_name] = level_preds
@@ -2366,17 +2420,17 @@ def recognizer_degradation_sweep(
         recompute_mode=recompute_mode,
         val_ceiling_pct=p_star_val,
         p_cross_pct=p_cross,
-        sign_correct=sign_ok,
         total_levels=len(levels),
         n_draws=len(perturbation_seeds),
         perturbation_seeds=list(perturbation_seeds),
         corruption_target=corruption_target,
-        mae_pp=float(np.mean(errors)) if errors else 0.0,
         levels=levels,
     )
     if has_val:
         result["val_sign_correct"] = val_sign_ok
-        result["val_mae_pp"] = float(np.mean(val_errors)) if val_errors else 0.0
+        result["val_mae_pp"] = float(np.mean(val_errors)) if val_errors else None
+        result["mae_pp"] = result["val_mae_pp"]
+        result["sign_correct"] = val_sign_ok
     if return_draw_predictions:
         result["draw_predictions"] = draw_predictions
     return result
@@ -2717,43 +2771,20 @@ def external_filter_replay(
     if eff_score_key is None:
         return None
 
-    # Map scalar reliability score onto synthetic gamma/rho thresholds matching target coverage
-    adapted = []
-    for rows in test_runs:
-        valid_scores = [
-            float(r[eff_score_key])
-            for r in rows
-            if r.get("valid", True) and r.get(eff_score_key) is not None
-        ]
-        if not valid_scores:
-            return None
-        thr = float(np.quantile(valid_scores, max(0.0, min(1.0, 1.0 - float(coverage)))))
-        run_out = []
-        for r in rows:
-            sc = float(r.get(eff_score_key, 0.0))
-            run_out.append(
-                dict(
-                    r,
-                    gamma=sc if sc >= thr else min(sc, thr - 1e-9),
-                    rho=1.0,
-                )
-            )
-        adapted.append((thr, run_out))
+    if not 0.0 <= coverage <= 1.0:
+        raise ValueError("filter coverage must be between 0 and 1")
 
-    # Normalize scores relative to each run's quantile threshold so threshold = 1.0
+    # Encode the exact top-k selection in descending rank order, including ties.
     norm_runs = []
-    for thr, run_out in adapted:
-        norm_rows = []
-        for r in run_out:
-            sc = float(r.get(eff_score_key, 0.0))
-            norm_rows.append(
-                dict(
-                    r,
-                    gamma=1.0 + (sc - thr),
-                    rho=1.0,
-                )
-            )
-        norm_runs.append(norm_rows)
+    for rows in test_runs:
+        candidates = [i for i, row in enumerate(rows) if row.get("valid", True)
+                      and row.get(eff_score_key) is not None and np.isfinite(float(row[eff_score_key]))]
+        if not candidates:
+            return None
+        ordered = sorted(candidates, key=lambda i: -float(rows[i][eff_score_key]))
+        k = int(round(coverage * len(ordered)))
+        scores = {i: 1.0 + (k - rank - 0.5) / len(ordered) for rank, i in enumerate(ordered)}
+        norm_runs.append([dict(row, gamma=scores.get(i, 0.0), rho=1.0) for i, row in enumerate(rows)])
 
     rep = filter_replay_analysis(
         norm_runs,

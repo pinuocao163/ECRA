@@ -221,13 +221,13 @@ def fit(
 
 
 @torch.no_grad()
-def collect_predictions(model, loader, device):
+def collect_predictions(model, loader, device, replay_admission=False):
     model.eval()
     rows = []
     weights = model.classifier.weight.detach()
     for batch in loader:
         batch = move_batch(batch, device)
-        out = model(batch)
+        out = model(batch, replay_admission=True) if replay_admission else model(batch)
         positions = batch["mask"].nonzero(as_tuple=False)
         base_logits = out["base_logits"]
         final_logits = out["logits"]
@@ -280,6 +280,8 @@ def collect_predictions(model, loader, device):
                 if rel_logits is not None:
                     row["rel_logits"] = rel_logits[index, turn].tolist()
                     row["rel_probs"] = rel_probs[index, turn].tolist()
+                if "unfiltered_logits" in out:
+                    row["unfiltered_prediction"] = int(out["unfiltered_logits"][index, turn].argmax())
                 if "beta" in out:
                     beta = out["beta"][index, turn]
                     effective = (1 - eta) * mu + eta * beta[:3]
@@ -370,7 +372,10 @@ def mechanism_metrics(rows, confidence_threshold=0.85):
 
 def evaluate(model, features, vids, config, cache, device, destination=None, name="test"):
     classes = len(LABELS[config["dataset"]])
-    rows = collect_predictions(model, make_loader(features, vids, config, cache), device)
+    rows = collect_predictions(
+        model, make_loader(features, vids, config, cache), device,
+        replay_admission=(name == "val" and destination is not None),
+    )
     labels = [r["label"] for r in rows]
     metrics = classification_metrics(labels, [r["prediction"] for r in rows], classes)
     metrics["reference"] = classification_metrics(
@@ -393,12 +398,22 @@ def select_admission_thresholds(
 ):
     from sklearn.metrics import f1_score
 
+    if not val_rows:
+        raise ValueError("threshold selection requires validation predictions")
     labels = np.asarray([r["label"] for r in val_rows], dtype=np.int64)
     base = np.asarray([r["reference_prediction"] for r in val_rows], dtype=np.int64)
-    final = np.asarray([r["prediction"] for r in val_rows], dtype=np.int64)
     valid = np.asarray([bool(r.get("valid", False)) for r in val_rows], dtype=bool)
     rho = np.asarray([float(r.get("rho", 0.0)) for r in val_rows], dtype=np.float64)
     gamma = np.asarray([float(r.get("gamma", 0.0)) for r in val_rows], dtype=np.float64)
+    eligible = valid & (rho >= min(rho_grid)) & (gamma >= min(gamma_grid))
+    if any(
+        "unfiltered_prediction" not in row and not row.get("admitted", False)
+        for row, candidate in zip(val_rows, eligible) if candidate
+    ):
+        raise ValueError("validation rows lack unfiltered predictions; rerun checkpoint evaluation on val")
+    final = np.asarray(
+        [r.get("unfiltered_prediction", r["prediction"]) for r in val_rows], dtype=np.int64
+    )
     best = dict(delta_rho=0.60, delta_gamma=0.85, weighted_f1=-1.0)
     for dr in rho_grid:
         for dg in gamma_grid:

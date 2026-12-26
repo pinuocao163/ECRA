@@ -80,14 +80,14 @@ def compute_confusable_pairs(labels, predictions, dataset, top_k=3):
     return [pair for _, pair in scored[:top_k]]
 
 
-def fit_transform_visual_pca(features, train_vids, n_components=342):
+def fit_transform_visual_pca(features, train_vids, n_components=342, seed=42):
     from sklearn.decomposition import PCA
 
     train_frames = np.concatenate(
         [np.asarray(features["visual"][vid], dtype=np.float64) for vid in train_vids],
         axis=0,
     )
-    pca = PCA(n_components=n_components)
+    pca = PCA(n_components=n_components, random_state=seed)
     pca.fit(train_frames)
     transformed = dict(features)
     transformed["visual"] = {
@@ -95,6 +95,22 @@ def fit_transform_visual_pca(features, train_vids, n_components=342):
         for vid, arr in features["visual"].items()
     }
     return transformed, pca
+
+
+def prepare_m3ed_visual(features, train_vids, config, require_raw=False):
+    if config["dataset"] != "M3ED":
+        return features
+    if set(features["labels"]) - (features.get("series") or {}).keys():
+        raise ValueError("M3ED feature files must provide the dialogue-to-series mapping for bootstrap")
+    width = np.asarray(features["visual"][train_vids[0]]).shape[-1]
+    if width == config["visual_dim"]:
+        if require_raw:
+            raise ValueError("M3ED OOF requires visual features before PCA to refit on each training fold")
+        return features
+    prepared, _ = fit_transform_visual_pca(
+        features, train_vids, config["visual_dim"], seed=config["split_seed"]
+    )
+    return prepared
 
 
 def make_splits(features, config):
