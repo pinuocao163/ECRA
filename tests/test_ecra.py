@@ -981,6 +981,58 @@ class ConsensusAndSkipAgreements(unittest.TestCase):
 
 
 class PaperStrictAlignment(unittest.TestCase):
+    def test_label_conflict_oracle_and_third_label_counts(self):
+        from ecra.consensus import fusion_output_outcomes, label_conflict_oracle
+
+        cases = [(0, 0, 1, 0), (0, 1, 1, 0), (0, 1, 2, 2), (0, 0, 1, 1)]
+        rows = [dict(admitted=True, reference_prediction=b, llm_label=l, prediction=f, label=y)
+                for b, l, f, y in cases]
+        result = fusion_output_outcomes([rows, rows])
+        self.assertEqual(result["llm_label"]["all"], dict(repairs=0.0, harms=1.0, net=-1.0))
+        self.assertEqual(result["neither_label"]["agree"], dict(repairs=1.0, harms=1.0, net=0.0))
+        self.assertEqual(result["neither_label"]["disagree"]["repairs"], 1.0)
+        self.assertEqual(label_conflict_oracle(2, 5, 2), dict(skip_net=3, oracle_net=2, skip_to_oracle_ratio=1.5))
+
+    def test_llm_comparison_intersects_turn_ids_and_pairs_seeds(self):
+        from ecra.consensus import compare_llm_variants
+
+        rows = [dict(vid="dialogue", turn_id=i, label=0, reference_prediction=0,
+                     llm_label=llm, prediction=pred, admitted=True)
+                for i, (llm, pred) in enumerate(((0, 0), (1, 1), (0, 1)))]
+        alternate = [dict(rows[2], admitted=False, prediction=0), dict(rows[1], llm_label=0), rows[0]]
+        report = compare_llm_variants({"small": {42: rows}, "large": {42: alternate}}, "small", draws=10)
+        small, large = [report["variants"][name]["summary"] for name in ("small", "large")]
+        self.assertEqual(small["same_turns_count"], 2)
+        self.assertEqual(small["same_turns_a_pct"], 50.0)
+        self.assertEqual(large["same_turns_a_pct"], 100.0)
+        self.assertEqual(large["predicted_share_pct"], 100.0)
+        self.assertEqual(large["same_turns_share_pct"], 100.0)
+
+    def test_validation_policy_risk_distinguishes_two_decisions(self):
+        from ecra.consensus import validation_policy_risk
+
+        rows = [dict(vid="d", label=0, reference_prediction=b, llm_label=b, prediction=1, admitted=True)
+                for b in (0, 1)]
+        degraded = (np.array([True, True]), np.array([0, 1]), np.array([0, 0]))
+        result = validation_policy_risk([rows], [[degraded]], test_delta_acc=0.4, draws=10)
+        self.assertEqual(result["forecast"], dict(wrong_choice_pct=0.0, expected_loss_pp=0.0))
+        self.assertEqual(result["direct_wf1"], dict(wrong_choice_pct=100.0, expected_loss_pp=0.4))
+
+    def test_asr_features_replace_only_test_text_and_compute_corpus_wer(self):
+        from ecra.data import replace_test_transcripts
+
+        features = synthetic_features({"train": 2, "test": 2})
+        features["utterance_ids"] = {"train": ["train1", "train2"], "test": ["test1", "test2"]}
+        features["sentences"]["test"] = ["Hi there.", "I can't see you."]
+        asr = dict(utterance_ids={"test": ["test1", "test2"]}, sentences={"test": ["hi", "I can see you"]},
+                   text={"test": np.zeros_like(features["text"]["test"])})
+        adjusted, wer = replace_test_transcripts(features, asr, ["test"])
+        self.assertIs(adjusted["text"]["train"], features["text"]["train"])
+        self.assertIs(adjusted["audio"], features["audio"])
+        self.assertEqual(adjusted["sentences"]["test"], asr["sentences"]["test"])
+        self.assertEqual(wer["word_errors"], 2)
+        self.assertEqual(wer["reference_words"], 6)
+
     def test_oof_rebuilds_retrieval_and_calibration_per_fold(self):
         import argparse
         import tempfile
@@ -1040,14 +1092,14 @@ class PaperStrictAlignment(unittest.TestCase):
         self.assertEqual(selected["delta_rho"], 0.5)
         self.assertEqual(selected["weighted_f1"], 100.0)
 
-    def test_filter_coverage_ranks_turns_before_conditioning_on_reference_correctness(self):
+    def test_filter_coverage_is_defined_over_turns_at_risk(self):
         from ecra.consensus import filter_replay_analysis
 
         rows = [dict(vid=str(i), label=0, reference_prediction=b, prediction=f, llm_label=0,
                      valid=True, gamma=gamma, rho=0.9)
                 for i, (b, f, gamma) in enumerate(((1, 1, 0.99), (0, 0, 0.91), (0, 1, 0.81), (0, 0, 0.7)))]
         report = filter_replay_analysis([rows], coverages=(0.60,), draws=10)
-        self.assertEqual(report["coverage"]["60%"]["q"], 0.0)
+        self.assertEqual(report["coverage"]["60%"]["q"], 50.0)
 
     def test_margin_quartile_resampling_keeps_seeds_of_a_cluster_paired(self):
         from ecra.consensus import pooled_margin_quartile_analysis
@@ -1843,6 +1895,7 @@ class PaperStrictAlignment(unittest.TestCase):
             self.assertIn("summary", sw)
             self.assertEqual(len(sw["summary"]["levels"]), 3)
             self.assertIn("obs_delta_wf1_ci95", sw["summary"]["levels"][0])
+            self.assertIn("direct_wf1", sw["summary"]["levels"][0]["validation_policy_risk"])
 
     def test_readme_matches_paper_title_and_artifacts(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
@@ -1888,6 +1941,9 @@ class PaperStrictAlignment(unittest.TestCase):
             self.assertIn("a_pct", af[key])
             self.assertIn("share_pct", af[key])
         self.assertAlmostEqual(af["ecra"]["a_pct"], af["ecra_constant_step"]["a_pct"], places=8)
+        for step in ("0.25", "0.50", "0.75"):
+            self.assertEqual(af[f"ecra_step_{step}"]["step"], float(step))
+            self.assertEqual(af[f"ecra_step_{step}"]["a_pct"], af["ecra"]["a_pct"])
 
         vb = validation_breakeven_ci([r1, r2], cluster_key="vid", draws=200, seed=42)
         self.assertIsNotNone(vb)

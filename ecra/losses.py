@@ -45,7 +45,7 @@ def source_target(fields, gamma, rho, use_vad_hints=True):
         ],
         dim=-1,
     )
-    modality_target = normalize_positive(fields["hints"] + normalize_positive(cue_scores))
+    modality_target = F.normalize(fields["hints"] + F.normalize(cue_scores, p=1, dim=-1), p=1, dim=-1)
     strength = (
         (
             valence.abs()

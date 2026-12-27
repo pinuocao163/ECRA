@@ -1,5 +1,6 @@
 import json
 import pickle
+import re
 from pathlib import Path
 
 import numpy as np
@@ -47,6 +48,37 @@ def load_features(path):
     if len(raw) > 12 and isinstance(raw[12], dict):
         features["series"] = {str(key): str(value) for key, value in raw[12].items()}
     return features
+
+
+def replace_test_transcripts(features, asr, test_vids):
+    """Replace only test text and report corpus-level word error rate."""
+    adjusted = dict(features, sentences=dict(features["sentences"]), text=dict(features["text"]))
+    errors, reference_words = 0, 0
+    for vid in test_vids:
+        if vid not in asr["utterance_ids"] or list(asr["utterance_ids"][vid]) != list(features["utterance_ids"][vid]):
+            raise ValueError(f"ASR utterance IDs differ for dialogue {vid}")
+        hypotheses = asr["sentences"][vid]
+        reference = features["sentences"][vid]
+        if len(hypotheses) != len(reference) or np.shape(asr["text"][vid]) != np.shape(features["text"][vid]):
+            raise ValueError(f"ASR text must preserve the turn count and feature width for {vid}")
+        for ref, hyp in zip(reference, hypotheses):
+            target = re.findall(r"\w+(?:'\w+)*", ref.casefold().replace("’", "'"))
+            words = re.findall(r"\w+(?:'\w+)*", hyp.casefold().replace("’", "'"))
+            costs = list(range(len(words) + 1))
+            for i, token in enumerate(target, start=1):
+                next_costs = [i]
+                for j, word in enumerate(words, start=1):
+                    next_costs.append(min(costs[j] + 1, next_costs[j - 1] + 1, costs[j - 1] + (token != word)))
+                costs = next_costs
+            errors += costs[-1]
+            reference_words += len(target)
+        adjusted["sentences"][vid] = hypotheses
+        adjusted["text"][vid] = asr["text"][vid]
+    return adjusted, dict(
+        word_errors=errors,
+        reference_words=reference_words,
+        wer_pct=100 * errors / reference_words if reference_words else None,
+    )
 
 
 def class_vad_prototypes(dataset):

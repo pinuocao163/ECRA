@@ -142,7 +142,7 @@ def sample_self_consistency(
 ):
     """Sample k stochastic annotations per turn and compute self-consistency vs. the cached label.
 
-    Matches Appendix B Table 9 ('Self-consistency: share of sampled annotations that repeat
+    Matches Appendix B Table 11 ('Self-consistency: share of sampled annotations that repeat
     the cached label'). Writes self_consistency.jsonl and updates cache_file with the score.
     """
     if temperature <= 0.0 or n_samples < 1:

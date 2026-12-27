@@ -97,7 +97,7 @@ def break_even_stats(labels, base_preds, final_preds, mask=None):
 def pooled_break_even_stats(runs, group="agree", admitted_only=True):
     """Pool counts across matched seeds before computing p, r, q, and break-even p*.
 
-    Canonical multi-seed definition used across Tables 3, 4, and 10 and validation_breakeven_ci:
+    Canonical multi-seed definition used across Tables 3, 4, and 12 and validation_breakeven_ci:
     r = sum(B_s) / sum(N_err_s), q = sum(H_s) / sum(N_ok_s), p* = r / (r + q).
     """
     n_seeds = 0
@@ -169,7 +169,7 @@ def pooled_break_even_stats(runs, group="agree", admitted_only=True):
 
 
 def pooled_odds_and_lambda(runs, admitted_only=True):
-    """Pooled multi-seed Table 3 and Table 10 counts, odds, Lambda, and break-even ratios."""
+    """Pooled multi-seed Table 3 and Table 12 counts, odds, Lambda, and break-even ratios."""
     st_all = pooled_break_even_stats(runs, group="all", admitted_only=admitted_only)
     st_ag = pooled_break_even_stats(runs, group="agree", admitted_only=admitted_only)
     st_dis = pooled_break_even_stats(runs, group="disagree", admitted_only=admitted_only)
@@ -281,6 +281,47 @@ def consensus_breaking_breakdown(rows):
     )
 
 
+def label_conflict_oracle(agree_repairs, agree_harms, disagree_harms):
+    """Compare the gain from skipping agreements with preventing all disagreement harms."""
+    skip_net = agree_harms - agree_repairs
+    return dict(
+        skip_net=skip_net,
+        oracle_net=disagree_harms,
+        skip_to_oracle_ratio=skip_net / disagree_harms if disagree_harms else None,
+    )
+
+
+def fusion_output_outcomes(runs):
+    """Count repairs and harms by output label and agreement on admitted changes."""
+    groups = {
+        output: {group: dict(repairs=0, harms=0) for group in ("agree", "disagree")}
+        for output in ("llm_label", "neither_label")
+    }
+    for rows in runs:
+        for row in rows:
+            gold, base, final = row["label"], row["reference_prediction"], row["prediction"]
+            if not row.get("admitted", False) or base == final:
+                continue
+            llm = row["llm_label"]
+            group = "agree" if base == llm else "disagree"
+            output = "llm_label" if final == llm else "neither_label"
+            groups[output][group]["repairs"] += int(final == gold)
+            groups[output][group]["harms"] += int(base == gold)
+
+    def per_run(counts):
+        repairs = counts["repairs"] / len(runs)
+        harms = counts["harms"] / len(runs)
+        return dict(repairs=repairs, harms=harms, net=repairs - harms)
+
+    results = {}
+    for output, counts in groups.items():
+        total = {name: counts["agree"][name] + counts["disagree"][name] for name in ("repairs", "harms")}
+        results[output] = dict(
+            agree=per_run(counts["agree"]), disagree=per_run(counts["disagree"]), all=per_run(total)
+        )
+    return results
+
+
 def accept_reject_harm_breakdown(rows, delta_rho=0.60, delta_gamma=0.85):
     labels = np.asarray([r["label"] for r in rows], dtype=np.int64)
     base = np.asarray([r["reference_prediction"] for r in rows], dtype=np.int64)
@@ -373,8 +414,6 @@ def filter_replay_analysis(
                     dtype=bool,
                 ),
                 score=scores[risk_mask],
-                all_scores=scores,
-                risk_mask=risk_mask,
             )
         )
     if not parsed:
@@ -494,6 +533,8 @@ def filter_replay_analysis(
             net=float(round(b_ag + b_dis - h_tot, 4)),
             q=float(_rate(tot)),
             share=float(_share(tot)),
+            a_pct=float(_ratio(tot[na_col], tot[na_col] + tot[nd_col])),
+            label_conflict_oracle=label_conflict_oracle(b_ag, tot[ha_col] / n_seeds, tot[hd_col] / n_seeds),
         )
 
     harms_all = float(all_tot[hd_col] + all_tot[ha_col])
@@ -559,15 +600,28 @@ def filter_replay_analysis(
         ),
         coverage={},
     )
+    baseline_share = report["per_run"]["all"]["share"]
+    baseline_a = report["per_run"]["all"]["a_pct"]
+    admitted_a = report["per_run"]["admitted"]["a_pct"]
+    if 0 < baseline_share < 100 and 0 < baseline_a < 100 and np.isfinite(admitted_a):
+        report["log_odds_decomposition"]["selection_only_share_pct"] = (
+            predict_share_from_llm_accuracy([admitted_a], baseline_a, baseline_share)["predicted_shares_pct"][0]
+        )
+        if 0 < admitted_a < 100:
+            selection_multiplier = points["odds_mult_selection"]
+            report["log_odds_decomposition"]["rate_ratio_reduction_to_hold_share_pct"] = float(
+                100 * (1 - 1 / selection_multiplier)
+            )
 
     selections = {}
     for coverage in coverages:
         masks = []
         for run in parsed:
-            scores = run["all_scores"]
+            # Table 7 reports the coverage among turns at risk, not among all valid turns.
+            scores = run["score"]
             keep = np.zeros(len(scores), dtype=bool)
             keep[np.argsort(-scores, kind="stable")[: int(round(coverage * len(keep)))]] = True
-            masks.append(keep[run["risk_mask"]])
+            masks.append(keep)
         selections[f"{100 * coverage:g}%"] = _cluster_stats(masks)
     selections["thresholds"] = admitted
     for name, stats in selections.items():
@@ -593,7 +647,7 @@ def alternative_filters_replay(
 ):
     """Compare ECRA, single-signal filters, self-consistency, and constant step at matched coverage.
 
-    Matches Appendix B Table 9 ('Filters at matched coverage').
+    Matches Appendix B Table 11 ('Filters at matched coverage').
     """
     nd_col, hd_col, na_col, ha_col = range(4)
     parsed = []
@@ -655,11 +709,15 @@ def alternative_filters_replay(
             base_z = np.asarray([r["base_logits"] for r in ar_rows], dtype=float)
             rel_z = np.asarray([r["rel_logits"] for r in ar_rows], dtype=float)
             labels_ar = np.asarray([int(r["label"]) for r in ar_rows], dtype=int)
-            const_pred = ((1.0 - mean_eta) * base_z + mean_eta * rel_z).argmax(axis=-1)
-            harm_const = (const_pred != labels_ar).astype(float)
+            steps = {"mean": mean_eta, "0.25": 0.25, "0.50": 0.50, "0.75": 0.75}
+            harm_const = {
+                name: (((1.0 - step) * base_z + step * rel_z).argmax(axis=-1) != labels_ar)
+                for name, step in steps.items()
+            }
         else:
             has_const_step = False
             harm_const = None
+            steps = {}
 
         parsed.append(
             dict(
@@ -670,6 +728,7 @@ def alternative_filters_replay(
                 ),
                 harm_default=harm_default,
                 harm_const=harm_const,
+                steps=steps,
                 masks=dict(
                     none=np.ones(len(ar_rows), dtype=bool),
                     ecra=ecra_all[at_risk_idx],
@@ -688,12 +747,12 @@ def alternative_filters_replay(
         len(clusters), np.full(len(clusters), 1.0 / len(clusters)), size=draws
     ).astype(float)
 
-    def _stats(mask_key, use_const=False):
+    def _stats(mask_key, step=None):
         adm = np.zeros((len(clusters), 4), dtype=np.float64)
         blk = np.zeros((len(clusters), 4), dtype=np.float64)
         for run in parsed:
             m = run["masks"][mask_key]
-            h = run["harm_const"] if use_const else run["harm_default"]
+            h = run["harm_const"][step] if step is not None else run["harm_default"]
             idx = np.asarray([position[c] for c in run["cluster"]], dtype=int)
             for target, sel in ((adm, m), (blk, ~m)):
                 for col, grp, wt in (
@@ -711,8 +770,8 @@ def alternative_filters_replay(
         with np.errstate(divide="ignore", invalid="ignore"):
             return 100.0 * a / b
 
-    def _eval_filter(mask_key, use_const=False):
-        adm, blk = _stats(mask_key, use_const=use_const)
+    def _eval_filter(mask_key, step=None):
+        adm, blk = _stats(mask_key, step=step)
         a_tot = adm.sum(0)
         b_tot = blk.sum(0)
         a_pct = float(_ratio(a_tot[na_col], a_tot[nd_col] + a_tot[na_col]))
@@ -736,14 +795,17 @@ def alternative_filters_replay(
     if has_sc:
         out["self_consistency"] = _eval_filter("self_consistency")
     if has_const_step:
-        out["ecra_constant_step"] = _eval_filter("ecra", use_const=True)
+        out["ecra_constant_step"] = _eval_filter("ecra", step="mean")
+        out["ecra_constant_step"]["step_per_checkpoint"] = [run["steps"]["mean"] for run in parsed]
+        for step in ("0.25", "0.50", "0.75"):
+            out[f"ecra_step_{step}"] = dict(step=float(step), **_eval_filter("ecra", step=step))
     return out
 
 
 def validation_breakeven_ci(val_runs, cluster_key="vid", draws=10000, seed=42, admitted_only=True):
     """Paired cluster-bootstrap 95% CI for validation break-even p* = r/(r+q) on agreements.
 
-    Matches Appendix C Table 10 ('95% CI of p*'). Pools counts across matched seeds within
+    Matches Appendix C Table 12 ('95% CI of p*'). Pools counts across matched seeds within
     each cluster-bootstrap draw so point estimate matches pooled_break_even_stats exactly.
     """
     n_err_col, b_col, n_ok_col, h_col = range(4)
@@ -772,7 +834,7 @@ def validation_breakeven_ci(val_runs, cluster_key="vid", draws=10000, seed=42, a
     if not parsed:
         return None
 
-    clusters = np.unique(np.concatenate([r["cluster"] for r in parsed]))
+    clusters = sorted({str(r.get(cluster_key, r["vid"])) for rows in val_runs for r in rows})
     pos = {c: i for i, c in enumerate(clusters)}
     mat = np.zeros((len(clusters), 4), dtype=np.float64)
     for run in parsed:
@@ -783,9 +845,10 @@ def validation_breakeven_ci(val_runs, cluster_key="vid", draws=10000, seed=42, a
         np.add.at(mat[:, h_col], idx, run["harm"].astype(float))
 
     def _p_star(arr):
+        nr, nq = arr[..., n_err_col], arr[..., n_ok_col]
+        r = np.divide(arr[..., b_col], nr, out=np.zeros_like(nr), where=nr > 0)
+        q = np.divide(arr[..., h_col], nq, out=np.zeros_like(nq), where=nq > 0)
         with np.errstate(divide="ignore", invalid="ignore"):
-            r = arr[..., b_col] / arr[..., n_err_col]
-            q = arr[..., h_col] / arr[..., n_ok_col]
             return 100.0 * r / (r + q)
 
     tot = mat.sum(0)
@@ -804,7 +867,7 @@ def validation_breakeven_ci(val_runs, cluster_key="vid", draws=10000, seed=42, a
         p_star_pct=point,
         ci95=ci,
         n_clusters=int(len(clusters)),
-        n_seeds=len(parsed),
+        n_seeds=len(val_runs),
         draws=int(draws),
     )
 
@@ -876,6 +939,115 @@ def predict_share_from_llm_accuracy(a_values_pct, baseline_a_pct, baseline_share
         protection_ratio_q_ne_over_q_eq=float(1.0 / rate_ratio),
         predicted_shares_pct=preds,
     )
+
+
+def compare_llm_variants(variants, baseline, cluster_key="vid", draws=10000, seed=42):
+    """Tables 2 and 10 on each LLM's admitted set and on the common at-risk turns."""
+    if baseline not in variants or len(variants) < 2:
+        raise ValueError("provide the baseline LLM and at least one comparison")
+    seeds = sorted(variants[baseline])
+    if not seeds or any(set(runs) != set(seeds) for runs in variants.values()):
+        raise ValueError("all LLMs must have predictions for the same seeds")
+
+    def index_turns(rows):
+        index = {(str(r["vid"]), int(r["turn_id"])): r for r in rows}
+        if not index or len(index) != len(rows):
+            raise ValueError("prediction files must contain unique dialogue/turn IDs")
+        return index
+
+    def at_risk(rows):
+        return {key for key, r in rows.items() if r.get("admitted", False)
+                and r["reference_prediction"] == r["label"]}
+
+    same_turns = {}
+    for run_seed in seeds:
+        indexed = [index_turns(runs[run_seed]) for runs in variants.values()]
+        gold = {key: r["label"] for key, r in indexed[0].items()}
+        if any({key: r["label"] for key, r in rows.items()} != gold for rows in indexed[1:]):
+            raise ValueError(f"LLM predictions must cover the same labeled test turns for seed {run_seed}")
+        same_turns[run_seed] = set.intersection(*(at_risk(rows) for rows in indexed))
+
+    def percent(num, den):
+        return 100 * num / den if den else None
+
+    def average(values):
+        available = [v for v in values if v is not None]
+        return float(np.mean(available)) if available else None
+
+    output = {}
+    for name, runs in variants.items():
+        per_seed = []
+        skipped_runs, fused_runs = [], []
+        for run_seed in seeds:
+            rows = runs[run_seed]
+            agree = [r for r in rows if r.get("admitted", False) and r["reference_prediction"] == r["llm_label"]]
+            disagree = [r for r in rows if r.get("admitted", False) and r["reference_prediction"] != r["llm_label"]]
+            n_ag = sum(r["reference_prediction"] == r["label"] for r in agree)
+            n_dis = sum(r["reference_prediction"] == r["label"] for r in disagree)
+            h_ag = sum(r["reference_prediction"] == r["label"] != r["prediction"] for r in agree)
+            h_dis = sum(r["reference_prediction"] == r["label"] != r["prediction"] for r in disagree)
+            b_ag = sum(r["reference_prediction"] != r["label"] == r["prediction"] for r in agree)
+            common = [r for r in rows if (str(r["vid"]), int(r["turn_id"])) in same_turns[run_seed]]
+            common_harms = [r for r in common if r["prediction"] != r["label"]]
+            per_seed.append(dict(
+                seed=run_seed, n_agree_at_risk=n_ag, n_disagree_at_risk=n_dis,
+                agree_harms=h_ag, disagree_harms=h_dis, agree_repairs=b_ag,
+                a_pct=percent(n_ag, n_ag + n_dis), share_pct=percent(h_ag, h_ag + h_dis),
+                q_agree_pct=percent(h_ag, n_ag), q_disagree_pct=percent(h_dis, n_dis),
+                same_turns_count=len(common),
+                same_turns_a_pct=percent(sum(r["llm_label"] == r["label"] for r in common), len(common)),
+                same_turns_share_pct=percent(sum(r["llm_label"] == r["label"] for r in common_harms), len(common_harms)),
+                wf1=_wf1([r["label"] for r in rows], [r["prediction"] for r in rows]),
+            ))
+            fused_runs.append([r["prediction"] for r in rows])
+            skipped_runs.append([
+                dict(r, prediction=r["prediction"] if r.get("admitted") and r["reference_prediction"] != r["llm_label"]
+                     else r["reference_prediction"]) for r in rows
+            ])
+        summary = {key: average([r[key] for r in per_seed]) for key in per_seed[0] if key != "seed"}
+        summary["label_conflict_oracle"] = label_conflict_oracle(
+            summary["agree_repairs"], summary["agree_harms"], summary["disagree_harms"]
+        )
+        for label, alpha in (("skip_minus_default", 0.05), ("skip_minus_default_bonferroni", 0.05 / 9)):
+            summary[label] = paired_multiseed_cluster_bootstrap_wf1_diff(
+                skipped_runs, fused_runs, cluster_key=cluster_key, n_draws=draws, seed=seed, alpha=alpha
+            )
+        output[name] = dict(summary=summary, per_seed=per_seed)
+
+    base = output[baseline]["summary"]
+    eligible_baseline = all(value is not None and 0 < value < 100 for value in (base["a_pct"], base["share_pct"]))
+    errors = []
+    for name, report in output.items():
+        summary = report["summary"]
+        a, share = summary["a_pct"], summary["share_pct"]
+        valid_rates = all(value is not None and 0 < value < 100 for value in (a, share))
+        if valid_rates:
+            summary["protection_ratio_q_ne_over_q_eq"] = predict_share_from_llm_accuracy([], a, share)[
+                "protection_ratio_q_ne_over_q_eq"
+            ]
+        if name == baseline or not eligible_baseline:
+            continue
+        if a is not None:
+            prediction = predict_share_from_llm_accuracy([a], base["a_pct"], base["share_pct"])["predicted_shares_pct"][0]
+            summary["predicted_share_pct"] = prediction
+            if share is not None:
+                errors.append(abs(prediction - share))
+        if valid_rates:
+            delta_share = math.log(share / (100 - share)) - math.log(base["share_pct"] / (100 - base["share_pct"]))
+            if delta_share:
+                delta_selection = math.log(a / (100 - a)) - math.log(base["a_pct"] / (100 - base["a_pct"]))
+                summary["selection_share_of_log_odds_change_pct"] = float(100 * delta_selection / delta_share)
+        base_n = base["n_agree_at_risk"] + base["n_disagree_at_risk"]
+        new_n = summary["n_agree_at_risk"] + summary["n_disagree_at_risk"]
+        if base["agree_harms"] and summary["n_agree_at_risk"]:
+            summary["agreement_harm_change_factors"] = dict(
+                total=summary["agree_harms"] / base["agree_harms"],
+                at_risk_count=new_n / base_n,
+                a=(summary["n_agree_at_risk"] / new_n) / (base["n_agree_at_risk"] / base_n),
+                q_agree=(summary["agree_harms"] / summary["n_agree_at_risk"])
+                / (base["agree_harms"] / base["n_agree_at_risk"]),
+            )
+    return dict(baseline=baseline, seeds=seeds, share_prediction_mae_pp=average(errors), variants=output)
 
 
 def odds_and_lambda(rows):
@@ -1372,7 +1544,8 @@ def _step_replay_metrics(labels, base_preds, base_z, rel_z, admitted, step_eta):
     )
 
 
-def replay_policies(rows, val_rows=None, kappa_grid=None, kappa=None, eps=1e-4, shuffle_seed=42):
+def replay_policies(rows, val_rows=None, kappa_grid=None, kappa=None, eps=1e-4, shuffle_seed=42,
+                    return_predictions=False):
     labels = np.asarray([r["label"] for r in rows], dtype=np.int64)
     base = np.asarray([r["reference_prediction"] for r in rows], dtype=np.int64)
     final = np.asarray([r["prediction"] for r in rows], dtype=np.int64)
@@ -1395,7 +1568,7 @@ def replay_policies(rows, val_rows=None, kappa_grid=None, kappa=None, eps=1e-4, 
     skip_margin_preds = base.copy()
     if k_keep > 0 and admitted.any():
         adm_idx = np.flatnonzero(admitted)
-        order = adm_idx[np.argsort(margin[adm_idx])]
+        order = adm_idx[np.argsort(margin[adm_idx], kind="stable")]
         chosen = order[: min(k_keep, len(order))]
         skip_margin_preds[chosen] = final[chosen]
 
@@ -1433,6 +1606,12 @@ def replay_policies(rows, val_rows=None, kappa_grid=None, kappa=None, eps=1e-4, 
             accuracy=float(100.0 * accuracy_score(labels, third_class_fb)),
         ),
     )
+    if return_predictions:
+        for name, preds in (
+            ("skip_high_margins", skip_margin_preds), ("skip_agreements", skip_preds),
+            ("third_class_fallback", third_class_fb),
+        ):
+            results[name]["predictions"] = preds.tolist()
 
     log_base = _base_logit_matrix(rows)
     if log_base is not None:
@@ -2216,10 +2395,11 @@ def recognizer_degradation_sweep(
     corruption_target="non_gold",
     return_draw_predictions=False,
     recompute_fn=None,
+    return_validation_draws=False,
 ):
     """Jointly degrade reference logits and cache labels on fixed admitted turns.
 
-    Implements Table 4 and the fixed-layer controls of Table 11:
+    Implements Table 4 and the fixed-layer controls of Table 13:
     levels L1-L5 pair isotropic Gaussian logit noise sigma_l in {0, 0.5, 1.0, 1.5, 2.0}
     with evidence-aligned cache-label corruption on {0, 10, 20, 35, 50}% of admitted turns,
     averaged over 10 independent perturbation draws (RNG seeds 2026-2035).
@@ -2271,17 +2451,24 @@ def recognizer_degradation_sweep(
         v_adm_idx = np.flatnonzero(v_adm)
         v_logit_std = float(v_base_z.std()) if v_base_z.size else 1.0
         v_ret = val_retrieved_labels if val_retrieved_labels is not None else retrieved_labels
+        if return_validation_draws:
+            v_rel_z = np.asarray([r["rel_logits"] for r in val_rows], dtype=np.float64)
+            v_eta = np.asarray([r["eta"] for r in val_rows], dtype=np.float64)
+            v_clean_f = np.asarray([r["prediction"] for r in val_rows], dtype=np.int64)
 
     levels = []
     val_errors = []
     val_sign_ok = 0
     draw_predictions = {} if return_draw_predictions else None
+    validation_draws = {} if return_validation_draws and has_val else None
 
     for idx, (scale, corr_rate) in enumerate(zip(noise_scales, corruption_rates), start=1):
         draw_G, draw_W, draw_B, draw_H = [], [], [], []
         draw_obs_dacc, draw_obs_dwf1 = [], []
         val_agreement_count, val_agreement_correct = 0, 0
+        corrupted_wrong_reference, corrupted_wrong_agreements = 0, 0
         level_preds = []
+        level_val_preds = []
 
         for pseed in perturbation_seeds:
             rng = np.random.RandomState(pseed)
@@ -2314,6 +2501,10 @@ def recognizer_degradation_sweep(
                 f_deg = np.where(adm, comb.argmax(axis=-1), b_deg)
 
             agree = adm & (b_deg == llm_deg)
+            corrupted_wrong = np.asarray(chosen_list, dtype=int)
+            corrupted_wrong = corrupted_wrong[b_deg[corrupted_wrong] != labels[corrupted_wrong]]
+            corrupted_wrong_reference += len(corrupted_wrong)
+            corrupted_wrong_agreements += int(agree[corrupted_wrong].sum())
             skip_pred = np.where(agree, b_deg, f_deg)
             st = break_even_stats(labels, b_deg, f_deg, agree)
             wrong_ag = int(np.sum(agree & (b_deg != labels)))
@@ -2351,6 +2542,12 @@ def recognizer_degradation_sweep(
                 v_agree = v_adm & (vb_deg == v_llm_deg)
                 val_agreement_count += int(v_agree.sum())
                 val_agreement_correct += int((v_agree & (vb_deg == v_labels)).sum())
+                if validation_draws is not None:
+                    if scale == 0:
+                        fused = v_clean_f
+                    else:
+                        fused = ((1.0 - v_eta[:, None]) * vz_deg + v_eta[:, None] * v_rel_z).argmax(axis=-1)
+                    level_val_preds.append((v_agree, vb_deg, np.where(v_adm, fused, vb_deg)))
 
         sum_G = float(np.sum(draw_G))
         sum_W = float(np.sum(draw_W))
@@ -2379,7 +2576,10 @@ def recognizer_degradation_sweep(
             noise_scale=float(scale),
             corruption_rate=float(corr_rate),
             agree_count=float(np.mean(draw_G)),
+            correct_agreements=sum_ok / len(perturbation_seeds),
             wrong_agreements=float(np.mean(draw_W)),
+            corrupted_wrong_reference=corrupted_wrong_reference,
+            corrupted_wrong_agreements=corrupted_wrong_agreements,
             repairs=float(np.mean(draw_B)),
             harms=float(np.mean(draw_H)),
             p=pooled_p,
@@ -2407,6 +2607,8 @@ def recognizer_degradation_sweep(
         levels.append(level_entry)
         if return_draw_predictions:
             draw_predictions[level_name] = level_preds
+        if validation_draws is not None:
+            validation_draws[level_name] = level_val_preds
 
     p_cross = None
     for a, b in zip(levels, levels[1:]):
@@ -2433,6 +2635,70 @@ def recognizer_degradation_sweep(
         result["sign_correct"] = val_sign_ok
     if return_draw_predictions:
         result["draw_predictions"] = draw_predictions
+    if validation_draws is not None:
+        result["validation_draws"] = validation_draws
+    return result
+
+
+def validation_policy_risk(val_runs, perturbations, test_delta_acc, cluster_key="vid", draws=10000, seed=42):
+    """Compare the forecast's decision with direct validation W-F1 in Table 12."""
+    if len(val_runs) != len(perturbations) or not val_runs:
+        raise ValueError("validation rows and perturbations must match by seed")
+    clusters = sorted({str(r.get(cluster_key, r["vid"])) for rows in val_runs for r in rows})
+    indices = {key: idx for idx, key in enumerate(clusters)}
+    n_clusters = len(clusters)
+    weights = np.random.default_rng(seed).multinomial(
+        n_clusters, np.full(n_clusters, 1.0 / n_clusters), size=draws
+    ).astype(float)
+    clean = np.zeros((n_clusters, 4))
+    shifted = np.zeros((n_clusters, 2))
+    wf1_deltas = np.zeros(draws)
+    n_measurements = 0
+
+    def divide(numer, denom):
+        return np.divide(numer, denom, out=np.zeros_like(numer), where=denom > 0)
+
+    for rows, repeats in zip(val_runs, perturbations):
+        gold = np.asarray([r["label"] for r in rows])
+        base = np.asarray([r["reference_prediction"] for r in rows])
+        fused = np.asarray([r["prediction"] for r in rows])
+        agree = np.asarray([r.get("admitted", False) and r["reference_prediction"] == r.get("llm_label") for r in rows])
+        cluster = np.asarray([indices[str(r.get(cluster_key, r["vid"]))] for r in rows])
+        correct = base == gold
+        for i, mask in enumerate((agree & correct, agree & ~correct, agree & ~correct & (fused == gold),
+                                  agree & correct & (fused != gold))):
+            np.add.at(clean[:, i], cluster, mask)
+
+        if repeats is None:
+            repeats = [(agree, base, fused)]
+        for deg_agree, deg_base, deg_fused in repeats:
+            np.add.at(shifted[:, 0], cluster, deg_agree)
+            np.add.at(shifted[:, 1], cluster, deg_agree & (deg_base == gold))
+            skipped = np.where(deg_agree, deg_base, deg_fused)
+            classes = 1 + int(max(gold.max(), skipped.max(), deg_fused.max()))
+            support = np.zeros((n_clusters, classes))
+            np.add.at(support, (cluster, gold), 1)
+            support = weights @ support
+            count = support.sum(axis=1)
+            for preds, sign in ((skipped, 1), (deg_fused, -1)):
+                tp = np.zeros((n_clusters, classes))
+                predicted = np.zeros_like(tp)
+                np.add.at(tp, (cluster, gold), preds == gold)
+                np.add.at(predicted, (cluster, preds), 1)
+                f1 = divide(2 * (weights @ tp), support + weights @ predicted)
+                wf1_deltas += sign * divide((support * f1).sum(axis=1), count)
+            n_measurements += 1
+
+    n_right, n_wrong, repairs, harms = (weights @ clean).T
+    n_agree, agree_correct = (weights @ shifted).T
+    r, q, p = divide(repairs, n_wrong), divide(harms, n_right), divide(agree_correct, n_agree)
+    forecast_skip = (p * q - (1 - p) * r > 0) & (n_agree > 0)
+    direct_skip = wf1_deltas / n_measurements > 1e-12
+    prefer_skip = test_delta_acc > 0
+    result = dict(draws=draws, n_clusters=n_clusters)
+    for name, chosen in (("forecast", forecast_skip), ("direct_wf1", direct_skip)):
+        wrong = float(np.mean(chosen != prefer_skip)) if abs(test_delta_acc) > 1e-12 else 0.0
+        result[name] = dict(wrong_choice_pct=100 * wrong, expected_loss_pp=wrong * abs(test_delta_acc))
     return result
 
 
@@ -2661,7 +2927,7 @@ def pooled_session_bootstrap_wf1_diff(
 
 
 def holm_bonferroni_correction(pvalues, alpha=0.05):
-    """Holm step-down multiplicity correction (Appendix F Table 14 over nine baselines)."""
+    """Holm step-down multiplicity correction (Appendix F Table 16 over nine baselines)."""
     p = np.asarray(pvalues, dtype=np.float64)
     m = len(p)
     order = np.argsort(p)

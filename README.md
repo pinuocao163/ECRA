@@ -13,7 +13,7 @@ On fixed trained models across IEMOCAP, MELD, and held-out Mandarin M3ED, reliab
 The codebase implements the accounting, formal diagnostics, and fusion testbed presented in Section 3 and Appendices A–F of the paper:
 
 - **Reliability Selection and LLM Accuracy (Section 3.1, Eq. 1; Appendix A, Proposition 2, Eq. 8):** Evaluates the consensus-breaking share odds $(a / (1 - a)) \cdot (q_= / q_{\ne})$, the log-odds decomposition $\Delta\operatorname{logit}(\mathrm{Share}) = \Delta_{\mathrm{sel}} + \Delta_{\mathrm{rate}}$ with paired cluster-bootstrap CIs, and Eq. 1 share predictions across LLMs.
-- **Break-Even Odds (Section 3.2, Eq. 2; Appendix A, Proposition 1, Eq. 7):** Pools counts across seeds to estimate $p$, $r$, $q$, and $p^* = r / (r + q)$, with 10,000-draw paired cluster-bootstrap 95% CIs. Table 4 uses the clean proposals and steps throughout the degradation sweep (10 draws, seeds `2026–2035`). Table 11 includes a separate fusion-layer rerun.
+- **Break-Even Odds (Section 3.2, Eq. 2; Appendix A, Proposition 1, Eq. 7):** Pools counts across seeds to estimate $p$, $r$, $q$, and $p^* = r / (r + q)$, with 10,000-draw paired cluster-bootstrap 95% CIs. Table 4 uses clean proposals and steps throughout the degradation sweep (10 draws, seeds `2026–2035`). Table 12 compares two ways to choose a policy on validation data. Table 13 adds fusion-layer and ASR reruns.
 - **Breaking Condition and Consensus-Preserving Step (Section 3.3, Eq. 3; Appendix A, Proposition 3):** Audits logit-segment updates $z^{\mathrm{final}} = (1 - \eta) z^{\mathrm{base}} + \eta z^{\mathrm{rel}}$, measures proposal lead loss and within-label appraisal/hint permutations, and implements the margin-dependent step cap $\tilde\eta = \min(\eta, (1 - \varepsilon)\eta^*)$ on agreements.
 - **Value of Agreement (Section 3.4; Appendix A, Proposition 4, Eq. 9):** Quantifies margin-quartile contrasts, joint class-and-margin standardized contrasts, and $\mathrm{VoA}$ relative to confidence-only policies.
 - **Skipping Agreements and ECRA Testbed (Sections 3.5–3.7, Eqs. 4–6, Figure 2; Appendix F, Eqs. 10–11):**
@@ -199,6 +199,8 @@ python scripts/filter_intervals.py --run-dir outputs/iemocap/ablations/all_recor
 python scripts/filter_intervals.py --run-dir outputs/m3ed/ablations/all_records_xi --cluster-key series
 ```
 
+Table 7's coverage sweep targets coverage among turns at risk. Table 11 compares single-signal filters at the reliability filter's coverage, and includes the mean checkpoint step and preset steps `0.25`, `0.50`, and `0.75`. For Table 9, the label-conflict oracle gain is the number of harms on disagreements. The skipping gain is harms minus repairs on agreements.
+
 ### Out-of-Fold Predictions, Matched Replays, and Diagnostics (Tables 3, 5, 12, 14; Figure 3)
 
 Generate five-fold dialogue-level OOF predictions for learned gates `(a, b, b+, c, full)` and $2 \times 2$ two-label routers. For each fold, the command builds retrieval from the fold's training dialogues, regenerates annotations, calibrates confidence, and trains the recognizer for each seed. It stores fold caches under `runs/oof_folds/` and held-out predictions under `runs/<seed>/`. Pass the same local `--generator` used for the main run. Regenerate OOF files produced with the earlier shared-cache procedure.
@@ -213,6 +215,8 @@ python -m ecra replay --config configs/iemocap.json --work outputs/iemocap --boo
 Gate and router results require the matching seed's OOF predictions. Use separate work directories for changes to the prompt, session split, or generator. Annotation generation resumes when the prompt fingerprint, generator path, and token limits match.
 
 The `margin_quartiles` entry in `replay_aggregate.json` contains Figure 3 estimates and paired 95% intervals. Quartile boundaries come from validation margins for each seed.
+
+`fusion_output_outcomes` gives the Table 8 repair and harm counts when fusion adopts the LLM label or outputs neither label. `third_label_fallback_minus_skip` gives the paired Table 5 comparison for returning the reference on remaining third-label outputs.
 
 ### Joint Degradation Sweep, Field Permutation, Cache Corruption, Causal Audit, Self-Consistency, and External Systems
 
@@ -233,6 +237,25 @@ python -m ecra self-consistency --config configs/iemocap.json --work outputs/iem
 python -m ecra permute-fields   --config configs/iemocap.json --work outputs/iemocap --permutations 10 --device cuda:0
 python -m ecra causal-audit     --config configs/iemocap.json --work outputs/iemocap --split test --device cuda:0
 python -m ecra eval-external    --config configs/iemocap.json --work outputs/mkfm --name runs --filter-score-key confidence --filter-coverage 0.40 --bootstrap-draws 10000
+```
+
+For Table 12, `crossover_sweep.json` reports the validation-bootstrap wrong-choice probability and expected loss at each fixed-layer degradation level. Each draw samples validation dialogues with all seeds together. The forecast combines pooled clean validation repair and harm rates with validation agreement accuracy at that level. The other decision uses the higher validation W-F1, with ties retaining ordinary ECRA.
+
+For the ASR row in Table 13, supply a feature pickle with Whisper-small test transcripts and the RoBERTa-large features extracted from those transcripts. Use the same dialogue and utterance IDs as the clean pickle. The rerun replaces test text, regenerates its annotations with the clean training bank and calibration, and runs the clean fusion checkpoints on those inputs. The report gives corpus-level WER with case and punctuation normalized, the forecast using ASR reference accuracy, and the observed improvement from skipping.
+
+```bash
+python -m ecra asr-replay --config configs/iemocap.json --work outputs/iemocap --asr-features data/iemocap_whisper_small_features.pkl --device cuda:0
+```
+
+For Tables 2 and 10, train Base + ECRA for each local generator in its own work directory with the same config and seeds. Pass the five directories containing the seed runs to `compare-llms`. It joins predictions by seed, dialogue and turn ID. The shared subset contains only turns admitted with a correct reference for every LLM.
+
+```bash
+python -m ecra compare-llms --config configs/iemocap.json --work outputs/iemocap \
+  --llm-run Qwen2.5-1.5B=outputs/iemocap_qwen15/runs \
+  --llm-run Llama-3.1-8B=outputs/iemocap_llama/runs \
+  --llm-run InternLM3-8B=outputs/iemocap_intern/runs \
+  --llm-run Qwen2.5-7B=outputs/iemocap_qwen7/runs \
+  --llm-run Qwen2.5-72B=outputs/iemocap_qwen72/runs
 ```
 
 For the Table 15 corruption control, generate a cache with 30% of valid test labels replaced, then rerun each trained checkpoint on that cache. The commands below save predictions in a dedicated run directory. The corrupted records keep confidence, appraisals, and hints and update label-dependent support.
@@ -269,9 +292,9 @@ DATASET=m3ed    bash scripts/run_replay.sh
 | Paper Artifact | Primary Command / Script |
 |---|---|
 | Table 1, Table 7, Table 8, Table 9, Table 11, Figure 1 (filter replay, repairs/net, skip vs. conflict oracle, alternative filters, constant step, coverage sweep, log-odds decomposition) | `python -m ecra self-consistency` + `python -m ecra filter-replay --name ablations/all_records_xi` + `scripts/run_ablations.sh` |
-| Table 2, Table 10 (multi-LLM sweep and per-run counts on Base + ECRA) | `run_main.sh` with `--set 'backbone="base"'` and `GENERATOR=<model_path>` |
+| Table 2, Table 10 (multi-LLM sweep and per-run counts on Base + ECRA) | `run_main.sh` with `--set 'backbone="base"'` and `GENERATOR=<model_path>`, followed by `compare-llms` |
 | Table 3, Table 5, Table 12, Table 14, Figure 3 (pooled break-even + validation $p^*$ CI, policies, gates, routers, calibration, VoA) | `bash scripts/run_main.sh` (`replay_summary.json`, `replay_aggregate.json`) |
-| Table 4, Table 13 (fixed-layer degradation and fusion-layer rerun) | `python -m ecra sweep` for the fixed-layer replay (`crossover_sweep.json`), and `--recompute-mode checkpoint` for the layer rerun (`crossover_layer_rerun.json`) |
+| Tables 4, 12 and 13 (degradation, validation risk, and reruns) | `sweep` for fixed-layer replay and validation risk, `sweep --recompute-mode checkpoint` for the layer rerun, and `asr-replay` for the Whisper shift |
 | Table 6, Table 15, Figure 4 (layers, backbones incl. causal PCGNet, caches, prompts, MKFM+ACS + external filter replay, CREMA-D, margin skipping) | `bash scripts/run_ablations.sh` + `corrupt` + `prompts --prompt-variant ...` + `eval-external` |
 | Appendix E & F (`Where the proposal breaks a label`, `Shared retrieval`, `Causal audit`) | `python -m ecra permute-fields`, `prompts --bank-half first` + `recompute-support --bank-half second`, `python -m ecra causal-audit` |
 | Figure 5(a) (IEMOCAP Sessions 1–4 LOSO + stratified pooled CI) | `run_main.sh` with `--set 'test_session="Ses01"'`..`"Ses04"` + `pooled_session_bootstrap_wf1_diff` |

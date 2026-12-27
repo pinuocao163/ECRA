@@ -22,6 +22,7 @@ from .consensus import (
     bonferroni_alpha,
     breaking_condition_diagnostics,
     cluster_bootstrap_wf1_diff,
+    compare_llm_variants,
     conditional_calibration_audit,
     consensus_breaking_breakdown,
     disagreement_selection_diagnostics,
@@ -31,6 +32,8 @@ from .consensus import (
     fit_and_eval_two_label_router,
     forecast_skip_accuracy,
     four_quadrant_outcomes,
+    fusion_output_outcomes,
+    label_conflict_oracle,
     margin_quartile_analysis,
     matched_rate_disagreement_adoption,
     midpoint_decomposition,
@@ -45,8 +48,9 @@ from .consensus import (
     series_exact_tests,
     validation_breakeven_ci,
     validation_check_error_bound,
+    validation_policy_risk,
 )
-from .data import LABELS, load_config, load_features, make_splits, prepare_m3ed_visual
+from .data import LABELS, load_config, load_features, make_splits, prepare_m3ed_visual, replace_test_transcripts
 from .engine import (
     evaluate,
     evaluate_appraisal_hint_permutation,
@@ -119,13 +123,16 @@ def command_prompts(args, config):
     )
 
 
-def _write_prompts(features, splits, config, work, prompt_variant="original", bank_half="all"):
+def _write_prompts(features, splits, config, work, prompt_variant="original", bank_half="all",
+                   target_splits=None):
     pairs = config["confusable_pairs"]
     bank_vids = _select_bank_vids(splits, config, bank_half=bank_half)
     retrieval = DualCueRetrieval(features, bank_vids, config)
     out_path = Path(work) / "prompts.jsonl"
     with open(out_path, "w", encoding="utf-8") as handle:
         for split, vids in splits.items():
+            if target_splits is not None and split not in target_splits:
+                continue
             for vid in vids:
                 for turn in range(len(features["labels"][vid])):
                     query, stats, examples = retrieval.retrieve(vid, turn)
@@ -490,6 +497,8 @@ def command_replay(args, config):
     margin_cutpoints = []
     skip_runs = []
     default_pred_runs = []
+    skip_margin_runs = []
+    fallback_runs = []
     gate_pred_runs = {lvl: [] for lvl in ("a", "b", "b+", "c", "full")}
     router_pred_runs = {
         f"{mtype}_{fset}": []
@@ -517,7 +526,10 @@ def command_replay(args, config):
         margin_cutpoints.append(val_cutpoints)
 
         cb = consensus_breaking_breakdown(test_rows)
-        pol = replay_policies(test_rows, val_rows=val_rows)
+        pol = replay_policies(test_rows, val_rows=val_rows, return_predictions=True)
+        skip_predictions = pol["skip_agreements"].pop("predictions")
+        skip_margin_runs.append(pol["skip_high_margins"].pop("predictions"))
+        fallback_runs.append(pol["third_class_fallback"].pop("predictions"))
         effective_cluster = cluster_key if cluster_key in test_rows[0] else "vid"
 
         entry = dict(
@@ -612,17 +624,7 @@ def command_replay(args, config):
             delta_gamma=config["confidence_threshold"],
         )
 
-        skip_rows = [
-            dict(
-                r,
-                prediction=(
-                    r["prediction"]
-                    if (r.get("admitted") and r.get("reference_prediction") != r.get("llm_label"))
-                    else r["reference_prediction"]
-                ),
-            )
-            for r in test_rows
-        ]
+        skip_rows = [dict(row, prediction=pred) for row, pred in zip(test_rows, skip_predictions)]
         default_preds = [r["prediction"] for r in test_rows]
         skip_runs.append(skip_rows)
         default_pred_runs.append(default_preds)
@@ -654,6 +656,15 @@ def command_replay(args, config):
             [dict(r, prediction=int(p)) for r, p in zip(rows, preds)]
             for rows, preds in zip(base_runs, pred_runs)
         ]
+
+    for name, preds_a, preds_b in (
+        ("third_label_fallback_minus_skip", fallback_runs, [[r["prediction"] for r in rows] for rows in skip_runs]),
+        ("skip_high_margins_minus_ecra", skip_margin_runs, default_pred_runs),
+    ):
+        paired_contrasts[name] = paired_multiseed_cluster_bootstrap_wf1_diff(
+            _rows_with_preds(test_runs_all, preds_a), preds_b, cluster_key=effective_cluster,
+            n_draws=args.bootstrap_draws, seed=boot_seed,
+        )
 
     if len(gate_pred_runs["c"]) == len(skip_runs):
         gate_c_runs = _rows_with_preds(skip_runs, gate_pred_runs["c"])
@@ -745,6 +756,10 @@ def command_replay(args, config):
         if (tot_h_ag + tot_h_dis) > 0
         else 0.0,
         pooled_test_odds_and_lambda=pooled_test,
+        fusion_output_outcomes=fusion_output_outcomes(test_runs_all),
+        label_conflict_oracle=label_conflict_oracle(
+            pooled_test["agree"]["repairs"], pooled_test["agree"]["harms"], pooled_test["disagree"]["harms"]
+        ),
         paired_contrasts=paired_contrasts,
         paired_contrasts_bonferroni=bonf_contrasts,
         macro_f1_skip_minus_ecra=paired_multiseed_cluster_bootstrap_metric_diff(
@@ -769,6 +784,11 @@ def command_replay(args, config):
             cluster_key=effective_cluster,
             draws=args.bootstrap_draws,
             seed=boot_seed,
+        )
+        obs = 100.0 * agg["label_conflict_oracle"]["skip_net"] / mean_test_total
+        agg["clean_validation_policy_risk"] = validation_policy_risk(
+            val_runs_all, [None] * len(val_runs_all), obs, cluster_key=effective_cluster,
+            draws=args.bootstrap_draws, seed=boot_seed,
         )
     if effective_cluster == "series":
         agg["series_exact_tests"] = series_exact_tests(
@@ -960,7 +980,7 @@ def command_sweep(args, config):
             raise FileNotFoundError(f"val_predictions.jsonl required for sweep in {path}")
         val_runs_all.append(read_jsonl(val_path))
 
-    # Unified pooled validation break-even stats across all matched seeds (matches Table 10)
+    # Pool validation counts across the matched seeds for Table 12.
     pooled_val_ag = pooled_break_even_stats(val_runs_all, group="agree", admitted_only=True)
     val_be_ci = validation_breakeven_ci(
         val_runs_all,
@@ -979,6 +999,7 @@ def command_sweep(args, config):
     reports = []
     all_test_rows = []
     level_draw_preds = {}
+    level_val_preds = {}
     for path, val_rows in zip(runs, val_runs_all):
         seed = int(path.name) if path.name.isdigit() else 42
         if use_checkpoint:
@@ -1016,8 +1037,11 @@ def command_sweep(args, config):
                 retrieved_labels=retrieved_labels,
                 corruption_target=getattr(args, "corruption_target", "non_gold"),
                 return_draw_predictions=True,
+                return_validation_draws=True,
             )
         draw_preds = sw.pop("draw_predictions")
+        for lvl, draws in sw.pop("validation_draws", {}).items():
+            level_val_preds.setdefault(lvl, []).append(draws)
         all_test_rows.append(test_rows)
         for lvl, pairs in draw_preds.items():
             level_draw_preds.setdefault(lvl, []).append(pairs)
@@ -1050,6 +1074,8 @@ def command_sweep(args, config):
         mean_ok = mean_G - mean_W
         mean_B = float(np.mean([e["repairs"] for e in lvl_entries]))
         mean_H = float(np.mean([e["harms"] for e in lvl_entries]))
+        corrupted_wrong = sum(e["corrupted_wrong_reference"] for e in lvl_entries)
+        corrupted_agree = sum(e["corrupted_wrong_agreements"] for e in lvl_entries)
         val_G = sum(e["val_agree_count"] for e in lvl_entries)
         val_correct = sum(e["val_correct_agreements"] for e in lvl_entries)
         p_val = val_correct / val_G if val_G else None
@@ -1063,7 +1089,9 @@ def command_sweep(args, config):
             noise_scale=lvl_entries[0]["noise_scale"],
             corruption_rate=lvl_entries[0]["corruption_rate"],
             agree_count=mean_G,
+            correct_agreements=mean_ok,
             wrong_agreements=mean_W,
+            corrupted_wrong_reference_agreement_pct=(100 * corrupted_agree / corrupted_wrong if corrupted_wrong else None),
             repairs=mean_B,
             harms=mean_H,
             p=float(100.0 * mean_ok / mean_G) if mean_G > 0 else 0.0,
@@ -1079,6 +1107,11 @@ def command_sweep(args, config):
             obs_delta_wf1=float(np.mean([e["obs_delta_wf1"] for e in lvl_entries])),
             obs_delta_wf1_ci95=[ci_wf1["ci_low"], ci_wf1["ci_high"]],
         )
+        if lvl_name in level_val_preds:
+            entry_agg["validation_policy_risk"] = validation_policy_risk(
+                val_runs_all, level_val_preds[lvl_name], entry_agg["obs_delta_acc"],
+                cluster_key=eff_cluster, draws=args.bootstrap_draws, seed=config["seeds"][0],
+            )
         agg_levels.append(entry_agg)
 
     p_cross = None
@@ -1120,6 +1153,104 @@ def command_sweep(args, config):
         f"wrote crossover sweep ({payload['summary']['recompute_mode']}) "
         f"for {len(reports)} seed(s) to {out_path}"
     )
+
+
+def command_compare_llms(args, config):
+    variants = {}
+    for entry in args.llm_run or ():
+        name, separator, directory = entry.partition("=")
+        if not separator or not name or not directory or name in variants:
+            raise ValueError("provide each --llm-run as a unique NAME=RUN_DIRECTORY")
+        paths = sorted(Path(directory).glob("*/test_predictions.jsonl"))
+        if not paths:
+            raise FileNotFoundError(f"no seed test predictions in {directory}")
+        variants[name] = {int(p.parent.name): read_jsonl(p) for p in paths}
+    report = compare_llm_variants(
+        variants, args.baseline_llm, cluster_key=args.cluster_key or config["cluster_key"],
+        draws=args.bootstrap_draws, seed=config["seeds"][0],
+    )
+    output = Path(args.output) if args.output else Path(args.work) / "llm_comparison.json"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(f"wrote LLM comparison to {output}")
+
+
+def command_asr_replay(args, config):
+    if not args.asr_features or config["dataset"] not in ("IEMOCAP", "MELD"):
+        raise ValueError("asr-replay requires --asr-features and an IEMOCAP or MELD config")
+    work = Path(args.work)
+    directory = run_directory(args)
+    runs = sorted(p.parent for p in directory.glob("*/best.pt"))
+    if not runs:
+        raise FileNotFoundError(f"no seed checkpoints in {directory}")
+    first_state = torch.load(runs[0] / "best.pt", map_location="cpu", weights_only=False)
+    if first_state["base_only"] or first_state["config"].get("skip_agreements"):
+        raise ValueError("ASR replay requires a clean fusion checkpoint with agreement updates enabled")
+    config = dict(first_state["config"], **{key: config[key] for key in LOCAL_PATHS})
+    val_runs = [read_jsonl(path / "val_predictions.jsonl") for path in runs]
+    clean_raw = [r for r in read_jsonl(work / "raw_cache.jsonl") if r["split"] in ("train", "val")]
+    splits = read_splits(work)
+    features, wer = replace_test_transcripts(
+        load_features(config["features"]), load_features(args.asr_features), splits["test"]
+    )
+
+    generator = args.generator
+    provenance = work / "generation.json"
+    if provenance.exists():
+        clean_generator = json.loads(provenance.read_text(encoding="utf-8"))["generator"]
+        if generator is not None and Path(generator).resolve() != Path(clean_generator):
+            raise ValueError("ASR replay must use the generator of the clean run")
+        generator = clean_generator
+    destination = directory / "asr"
+    destination.mkdir(parents=True, exist_ok=True)
+    _write_prompts(features, splits, config, destination, target_splits=("test",))
+    generate_annotations(config, destination, args.device, generator)
+    asr_raw = read_jsonl(destination / "raw_cache.jsonl")
+    calibrated, _ = calibrate_records(clean_raw + asr_raw, features, splits, config)
+    cache_path = destination / "cache.jsonl"
+    write_jsonl(cache_path, calibrated)
+    cache = load_cache(cache_path, features, config)
+
+    test_runs = []
+    skip_runs, fused_runs = [], []
+    for path in runs:
+        state = first_state if path == runs[0] else torch.load(path / "best.pt", map_location="cpu", weights_only=False)
+        if state["base_only"] or state["config"].get("skip_agreements"):
+            raise ValueError("ASR replay requires a clean fusion checkpoint with agreement updates enabled")
+        run_cfg = state["config"]
+        model = ECRA(run_cfg).to(args.device)
+        model.load_state_dict(state["state"])
+        seed_dir = destination / path.name
+        seed_dir.mkdir(exist_ok=True)
+        _, rows = evaluate(model, features, splits["test"], run_cfg, cache, args.device, seed_dir)
+        test_runs.append(rows)
+        policies = replay_policies(rows, return_predictions=True)
+        skipped = policies["skip_agreements"]["predictions"]
+        skip_runs.append([dict(row, prediction=pred) for row, pred in zip(rows, skipped)])
+        fused_runs.append([r["prediction"] for r in rows])
+        del model
+        torch.cuda.empty_cache()
+
+    agreements = pooled_break_even_stats(test_runs)
+    clean_validation = pooled_break_even_stats(val_runs)
+    mean_turns = float(np.mean([len(rows) for rows in test_runs]))
+    count = agreements["count"]
+    result = dict(
+        transcript_quality=wer,
+        agreements=agreements,
+        clean_validation=clean_validation,
+        forecast_using_asr_reference_accuracy=forecast_skip_accuracy(
+            clean_validation, count, mean_turns, test_agree_acc=agreements["ref_acc"] / 100
+        ),
+        forecast_using_clean_validation_only=forecast_skip_accuracy(clean_validation, count, mean_turns),
+        observed_delta_acc=100 * (agreements["harms"] - agreements["repairs"]) / mean_turns,
+        skip_minus_ecra_wf1=paired_multiseed_cluster_bootstrap_wf1_diff(
+            skip_runs, fused_runs, cluster_key="vid", n_draws=args.bootstrap_draws, seed=config["seeds"][0],
+        ),
+    )
+    output = Path(args.output) if args.output else destination / "asr_replay.json"
+    output.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    print(f"wrote ASR replay to {output}")
 
 
 def command_eval_external(args, config):
@@ -1173,6 +1304,8 @@ COMMANDS = {
     "filter-replay": command_filter_replay,
     "permute-fields": command_permute_fields,
     "sweep": command_sweep,
+    "compare-llms": command_compare_llms,
+    "asr-replay": command_asr_replay,
     "eval-external": command_eval_external,
 }
 
@@ -1233,6 +1366,9 @@ def main():
         help="use fixed clean proposals and steps by default; checkpoint reruns the fusion layer",
     )
     parser.add_argument("--filter-score-key")
+    parser.add_argument("--llm-run", action="append", help="NAME=RUN_DIRECTORY for compare-llms")
+    parser.add_argument("--asr-features", help="Whisper transcripts and their text features for asr-replay")
+    parser.add_argument("--baseline-llm", default="Qwen2.5-1.5B")
     parser.add_argument("--filter-coverage", type=float, default=0.40)
     parser.add_argument(
         "--set", dest="overrides", action="append", type=parse_override, default=[]
