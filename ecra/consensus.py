@@ -48,6 +48,19 @@ def _safe_logit(p):
     return np.log(p) - np.log1p(-p)
 
 
+def validate_cluster_ids(runs, cluster_key):
+    """Keep each dialogue in the same resampling cluster across all seeds."""
+    clusters_by_dialogue = {}
+    for rows in runs:
+        for row in rows:
+            cluster = row.get(cluster_key)
+            if cluster is None or str(cluster).strip() == "":
+                raise ValueError(f"Missing {cluster_key} for dialogue {row['vid']}")
+            vid = str(row["vid"])
+            if str(cluster) != clusters_by_dialogue.setdefault(vid, str(cluster)):
+                raise ValueError(f"Conflicting {cluster_key} for dialogue {vid}")
+
+
 def break_even_stats(labels, base_preds, final_preds, mask=None):
     y = np.asarray(labels, dtype=np.int64)
     b = np.asarray(base_preds, dtype=np.int64)
@@ -369,6 +382,7 @@ def filter_replay_analysis(
     Matches Section 4.2 (Table 1) and Appendix B (Tables 7-8, log-odds decomposition,
     repairs/net counts, and paired multi-seed cluster-bootstrap 95% CIs).
     """
+    validate_cluster_ids(runs, cluster_key)
     nd_col, hd_col, na_col, ha_col = range(4)
     parsed = []
     repairs_acc = {
@@ -399,10 +413,9 @@ def filter_replay_analysis(
         ]
         if not at_risk:
             continue
-        eff_key = cluster_key if cluster_key in at_risk[0] else "vid"
         parsed.append(
             dict(
-                cluster=np.asarray([str(r[eff_key]) for r in at_risk]),
+                cluster=np.asarray([str(r[cluster_key]) for r in at_risk]),
                 harm=np.asarray(
                     [int(r["prediction"]) != int(r["label"]) for r in at_risk], dtype=float
                 ),
@@ -649,6 +662,7 @@ def alternative_filters_replay(
 
     Matches Appendix B Table 11 ('Filters at matched coverage').
     """
+    validate_cluster_ids(runs, cluster_key)
     nd_col, hd_col, na_col, ha_col = range(4)
     parsed = []
     has_sc = True
@@ -658,7 +672,6 @@ def alternative_filters_replay(
         valid_rows = [r for r in rows if r.get("valid", True)]
         if not valid_rows:
             continue
-        eff_key = cluster_key if cluster_key in valid_rows[0] else "vid"
         ecra_all = np.asarray(
             [
                 min(
@@ -721,7 +734,7 @@ def alternative_filters_replay(
 
         parsed.append(
             dict(
-                cluster=np.asarray([str(r[eff_key]) for r in ar_rows]),
+                cluster=np.asarray([str(r[cluster_key]) for r in ar_rows]),
                 agree=np.asarray(
                     [int(r["reference_prediction"]) == int(r.get("llm_label", -1)) for r in ar_rows],
                     dtype=bool,
@@ -941,19 +954,20 @@ def predict_share_from_llm_accuracy(a_values_pct, baseline_a_pct, baseline_share
     )
 
 
+def index_prediction_turns(rows):
+    index = {(str(row["vid"]), int(row["turn_id"])): row for row in rows}
+    if not index or len(index) != len(rows):
+        raise ValueError("Prediction files must contain unique dialogue/turn IDs")
+    return index
+
+
 def compare_llm_variants(variants, baseline, cluster_key="vid", draws=10000, seed=42):
-    """Tables 2 and 10 on each LLM's admitted set and on the common at-risk turns."""
+    """Tables 2 and 10 use seed means; expose pooled rates for Appendix E."""
     if baseline not in variants or len(variants) < 2:
         raise ValueError("provide the baseline LLM and at least one comparison")
     seeds = sorted(variants[baseline])
     if not seeds or any(set(runs) != set(seeds) for runs in variants.values()):
         raise ValueError("all LLMs must have predictions for the same seeds")
-
-    def index_turns(rows):
-        index = {(str(r["vid"]), int(r["turn_id"])): r for r in rows}
-        if not index or len(index) != len(rows):
-            raise ValueError("prediction files must contain unique dialogue/turn IDs")
-        return index
 
     def at_risk(rows):
         return {key for key, r in rows.items() if r.get("admitted", False)
@@ -961,7 +975,7 @@ def compare_llm_variants(variants, baseline, cluster_key="vid", draws=10000, see
 
     same_turns = {}
     for run_seed in seeds:
-        indexed = [index_turns(runs[run_seed]) for runs in variants.values()]
+        indexed = [index_prediction_turns(runs[run_seed]) for runs in variants.values()]
         gold = {key: r["label"] for key, r in indexed[0].items()}
         if any({key: r["label"] for key, r in rows.items()} != gold for rows in indexed[1:]):
             raise ValueError(f"LLM predictions must cover the same labeled test turns for seed {run_seed}")
@@ -989,14 +1003,19 @@ def compare_llm_variants(variants, baseline, cluster_key="vid", draws=10000, see
             b_ag = sum(r["reference_prediction"] != r["label"] == r["prediction"] for r in agree)
             common = [r for r in rows if (str(r["vid"]), int(r["turn_id"])) in same_turns[run_seed]]
             common_harms = [r for r in common if r["prediction"] != r["label"]]
+            common_correct = sum(r["llm_label"] == r["label"] for r in common)
+            common_agree_harms = sum(r["llm_label"] == r["label"] for r in common_harms)
             per_seed.append(dict(
                 seed=run_seed, n_agree_at_risk=n_ag, n_disagree_at_risk=n_dis,
                 agree_harms=h_ag, disagree_harms=h_dis, agree_repairs=b_ag,
                 a_pct=percent(n_ag, n_ag + n_dis), share_pct=percent(h_ag, h_ag + h_dis),
                 q_agree_pct=percent(h_ag, n_ag), q_disagree_pct=percent(h_dis, n_dis),
                 same_turns_count=len(common),
-                same_turns_a_pct=percent(sum(r["llm_label"] == r["label"] for r in common), len(common)),
-                same_turns_share_pct=percent(sum(r["llm_label"] == r["label"] for r in common_harms), len(common_harms)),
+                same_turns_llm_correct=common_correct,
+                same_turns_harms=len(common_harms),
+                same_turns_agree_harms=common_agree_harms,
+                same_turns_a_pct=percent(common_correct, len(common)),
+                same_turns_share_pct=percent(common_agree_harms, len(common_harms)),
                 wf1=_wf1([r["label"] for r in rows], [r["prediction"] for r in rows]),
             ))
             fused_runs.append([r["prediction"] for r in rows])
@@ -1004,7 +1023,25 @@ def compare_llm_variants(variants, baseline, cluster_key="vid", draws=10000, see
                 dict(r, prediction=r["prediction"] if r.get("admitted") and r["reference_prediction"] != r["llm_label"]
                      else r["reference_prediction"]) for r in rows
             ])
+        totals = {
+            key: sum(r[key] for r in per_seed)
+            for key in (
+                "n_agree_at_risk", "n_disagree_at_risk", "agree_harms", "disagree_harms",
+                "agree_repairs", "same_turns_count", "same_turns_llm_correct",
+                "same_turns_harms", "same_turns_agree_harms",
+            )
+        }
         summary = {key: average([r[key] for r in per_seed]) for key in per_seed[0] if key != "seed"}
+        n_ag, n_dis = totals["n_agree_at_risk"], totals["n_disagree_at_risk"]
+        h_ag, h_dis = totals["agree_harms"], totals["disagree_harms"]
+        pooled_rates = dict(
+            a_pct=percent(n_ag, n_ag + n_dis),
+            share_pct=percent(h_ag, h_ag + h_dis),
+            q_agree_pct=percent(h_ag, n_ag),
+            q_disagree_pct=percent(h_dis, n_dis),
+            same_turns_a_pct=percent(totals["same_turns_llm_correct"], totals["same_turns_count"]),
+            same_turns_share_pct=percent(totals["same_turns_agree_harms"], totals["same_turns_harms"]),
+        )
         summary["label_conflict_oracle"] = label_conflict_oracle(
             summary["agree_repairs"], summary["agree_harms"], summary["disagree_harms"]
         )
@@ -1012,7 +1049,7 @@ def compare_llm_variants(variants, baseline, cluster_key="vid", draws=10000, see
             summary[label] = paired_multiseed_cluster_bootstrap_wf1_diff(
                 skipped_runs, fused_runs, cluster_key=cluster_key, n_draws=draws, seed=seed, alpha=alpha
             )
-        output[name] = dict(summary=summary, per_seed=per_seed)
+        output[name] = dict(summary=summary, pooled_counts=totals, pooled_rates=pooled_rates, per_seed=per_seed)
 
     base = output[baseline]["summary"]
     eligible_baseline = all(value is not None and 0 < value < 100 for value in (base["a_pct"], base["share_pct"]))

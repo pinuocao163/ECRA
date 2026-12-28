@@ -23,6 +23,7 @@ from .consensus import (
     breaking_condition_diagnostics,
     cluster_bootstrap_wf1_diff,
     compare_llm_variants,
+    compare_variant_log_odds,
     conditional_calibration_audit,
     consensus_breaking_breakdown,
     disagreement_selection_diagnostics,
@@ -33,6 +34,8 @@ from .consensus import (
     forecast_skip_accuracy,
     four_quadrant_outcomes,
     fusion_output_outcomes,
+    holm_bonferroni_correction,
+    index_prediction_turns,
     label_conflict_oracle,
     margin_quartile_analysis,
     matched_rate_disagreement_adoption,
@@ -49,8 +52,12 @@ from .consensus import (
     validation_breakeven_ci,
     validation_check_error_bound,
     validation_policy_risk,
+    validate_cluster_ids,
 )
-from .data import LABELS, load_config, load_features, make_splits, prepare_m3ed_visual, replace_test_transcripts
+from .data import (
+    LABELS, dialogue_split_index, load_config, load_features, make_splits,
+    prepare_m3ed_visual, replace_test_transcripts,
+)
 from .engine import (
     evaluate,
     evaluate_appraisal_hint_permutation,
@@ -82,7 +89,11 @@ SUMMARY_FIELDS = (
 
 
 def read_splits(work):
-    return json.loads((Path(work) / "splits.json").read_text(encoding="utf-8"))
+    splits = json.loads((Path(work) / "splits.json").read_text(encoding="utf-8"))
+    if set(splits) != {"train", "val", "test"}:
+        raise ValueError("splits.json must define train, val, and test dialogues")
+    dialogue_split_index(splits)
+    return splits
 
 
 def run_directory(args):
@@ -209,7 +220,7 @@ def command_causal_audit(args, config):
     for seed, ckpt_path in ckpts:
         state = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         run_cfg = dict(state["config"], **{key: config[key] for key in LOCAL_PATHS})
-        cache = None if state["base_only"] else load_cache(cache_path, features, run_cfg)
+        cache = None if state["base_only"] else load_cache(cache_path, features, run_cfg, splits=splits)
         model = ECRA(run_cfg, base_only=state["base_only"]).to(args.device)
         model.load_state_dict(state["state"])
         res = run_causal_audit(
@@ -286,7 +297,7 @@ def command_train(args, config):
     splits = read_splits(args.work)
     features = prepare_m3ed_visual(features, splits["train"], config)
     cache_path = Path(args.work) / (getattr(args, "cache_file", None) or "cache.jsonl")
-    cache = None if args.base_only else load_cache(cache_path, features, config)
+    cache = None if args.base_only else load_cache(cache_path, features, config, splits=splits)
     pairs = [] if args.base_only else config["confusable_pairs"]
     for seed in args.seeds or config["seeds"]:
         destination = run_directory(args) / str(seed)
@@ -341,7 +352,7 @@ def command_oof(args, config):
         )
         generate_annotations(config, fold_work, args.device, getattr(args, "generator", None))
         _calibrate_work(fold_features, fold_splits, config, fold_work)
-        cache = load_cache(fold_work / "cache.jsonl", fold_features, config)
+        cache = load_cache(fold_work / "cache.jsonl", fold_features, config, splits=fold_splits)
         for seed in seeds:
             model, _ = fit(
                 fold_features, fold_splits["train"], fold_splits["val"], config, cache,
@@ -375,7 +386,7 @@ def command_evaluate(args, config):
     model = ECRA(config, base_only=state["base_only"]).to(args.device)
     model.load_state_dict(state["state"])
     cache_path = Path(args.work) / (getattr(args, "cache_file", None) or "cache.jsonl")
-    cache = None if state["base_only"] else load_cache(cache_path, features, config)
+    cache = None if state["base_only"] else load_cache(cache_path, features, config, splits=splits)
     destination = Path(args.checkpoint).parent
     if getattr(args, "name", None):
         destination = run_directory(args) / str(state.get("seed", destination.name))
@@ -509,10 +520,12 @@ def command_replay(args, config):
 
     for path in runs:
         test_rows = read_jsonl(path / "test_predictions.jsonl")
+        validate_cluster_ids([test_rows], cluster_key)
         test_runs_all.append(test_rows)
         val_path = path / "val_predictions.jsonl"
         val_rows = read_jsonl(val_path) if val_path.exists() else None
         if val_rows is not None:
+            validate_cluster_ids([val_rows], cluster_key)
             val_runs_all.append(val_rows)
         oof_path = path / "oof_predictions.jsonl"
         gate_train_rows = read_jsonl(oof_path) if oof_path.exists() else None
@@ -530,7 +543,6 @@ def command_replay(args, config):
         skip_predictions = pol["skip_agreements"].pop("predictions")
         skip_margin_runs.append(pol["skip_high_margins"].pop("predictions"))
         fallback_runs.append(pol["third_class_fallback"].pop("predictions"))
-        effective_cluster = cluster_key if cluster_key in test_rows[0] else "vid"
 
         entry = dict(
             seed=seed,
@@ -641,6 +653,8 @@ def command_replay(args, config):
     out_path.write_text(json.dumps(reports, indent=2), encoding="utf-8")
 
     boot_seed = config["seeds"][0]
+    validate_cluster_ids(test_runs_all, effective_cluster)
+    validate_cluster_ids(val_runs_all, effective_cluster)
     paired_contrasts = dict(
         skip_minus_ecra=paired_multiseed_cluster_bootstrap_wf1_diff(
             skip_runs,
@@ -879,7 +893,7 @@ def command_permute_fields(args, config):
     splits = read_splits(args.work)
     features = prepare_m3ed_visual(features, splits["train"], config)
     cache_path = Path(args.work) / (getattr(args, "cache_file", None) or "cache.jsonl")
-    cache = load_cache(cache_path, features, config)
+    cache = load_cache(cache_path, features, config, splits=splits)
 
     if getattr(args, "checkpoint", None):
         ckpts = [(42, Path(args.checkpoint))]
@@ -981,6 +995,7 @@ def command_sweep(args, config):
         val_runs_all.append(read_jsonl(val_path))
 
     # Pool validation counts across the matched seeds for Table 12.
+    validate_cluster_ids(val_runs_all, cluster_key)
     pooled_val_ag = pooled_break_even_stats(val_runs_all, group="agree", admitted_only=True)
     val_be_ci = validation_breakeven_ci(
         val_runs_all,
@@ -994,7 +1009,7 @@ def command_sweep(args, config):
         features = load_features(config["features"])
         splits = read_splits(args.work)
         features = prepare_m3ed_visual(features, splits["train"], config)
-        cache = load_cache(cache_path, features, config)
+        cache = load_cache(cache_path, features, config, splits=splits)
 
     reports = []
     all_test_rows = []
@@ -1049,7 +1064,8 @@ def command_sweep(args, config):
 
     agg_levels = []
     n_levels = len(reports[0]["sweep"]["levels"])
-    eff_cluster = cluster_key if cluster_key in all_test_rows[0][0] else "vid"
+    validate_cluster_ids(all_test_rows, cluster_key)
+    eff_cluster = cluster_key
     mean_test_turns = float(np.mean([len(rows) for rows in all_test_rows]))
     for li in range(n_levels):
         lvl_entries = [r["sweep"]["levels"][li] for r in reports]
@@ -1155,16 +1171,21 @@ def command_sweep(args, config):
     )
 
 
-def command_compare_llms(args, config):
-    variants = {}
-    for entry in args.llm_run or ():
+def read_named_prediction_runs(entries, option):
+    runs = {}
+    for entry in entries or ():
         name, separator, directory = entry.partition("=")
-        if not separator or not name or not directory or name in variants:
-            raise ValueError("provide each --llm-run as a unique NAME=RUN_DIRECTORY")
+        if not separator or not name or not directory or name in runs:
+            raise ValueError(f"provide each {option} as a unique NAME=RUN_DIRECTORY")
         paths = sorted(Path(directory).glob("*/test_predictions.jsonl"))
         if not paths:
             raise FileNotFoundError(f"no seed test predictions in {directory}")
-        variants[name] = {int(p.parent.name): read_jsonl(p) for p in paths}
+        runs[name] = {int(p.parent.name): read_jsonl(p) for p in paths}
+    return runs
+
+
+def command_compare_llms(args, config):
+    variants = read_named_prediction_runs(args.llm_run, "--llm-run")
     report = compare_llm_variants(
         variants, args.baseline_llm, cluster_key=args.cluster_key or config["cluster_key"],
         draws=args.bootstrap_draws, seed=config["seeds"][0],
@@ -1173,6 +1194,98 @@ def command_compare_llms(args, config):
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(f"wrote LLM comparison to {output}")
+
+
+def command_summarize_safeguards(args, config):
+    """Summarize the separately trained Table 1 variants on matched test turns."""
+    work = Path(args.work)
+    entries = [f"unfiltered={work / 'ablations/all_records_xi'}",
+               f"ecra={work / (args.name or 'runs')}"]
+    if config["dataset"] != "M3ED":
+        entries.extend([f"smaller_steps={work / 'ablations/all_records_tau_xi'}",
+                        f"filter_only={work / 'ablations/no_trust_scaling'}"])
+    variants = read_named_prediction_runs(entries, "safeguard run")
+    seeds = sorted(args.seeds or config["seeds"])
+    reference = {}
+    matched = {}
+    for name, runs in variants.items():
+        if any(seed not in runs for seed in seeds):
+            raise ValueError(f"{name} is missing the requested seed predictions")
+        matched[name] = []
+        for seed in seeds:
+            index = index_prediction_turns(runs[seed])
+            gold = {key: row["label"] for key, row in index.items()}
+            if gold != reference.setdefault(seed, gold):
+                raise ValueError(f"{name} and the unfiltered run have different labeled test turns for seed {seed}")
+            if "admitted" not in next(iter(index.values())):
+                raise ValueError(f"{name} requires fusion predictions with admission recorded")
+            if name in ("unfiltered", "smaller_steps") and any(
+                not row.get("admitted", False) for row in index.values() if row.get("valid", True)
+            ):
+                raise ValueError(f"{name} must update every valid annotation")
+            matched[name].append(list(index.values()))
+
+    summary = {}
+    for name, runs in matched.items():
+        stats = pooled_odds_and_lambda(runs)
+        agree, disagree = stats["agree"], stats["disagree"]
+        summary[name] = dict(
+            harms_per_run=stats["all"]["harms"],
+            harms_per_100_at_risk=stats["all"]["harm_rate"],
+            consensus_breaking_share_pct=stats["consensus_breaking_share_pct"],
+            label_conflict_oracle=label_conflict_oracle(
+                agree["repairs"], agree["harms"], disagree["harms"]
+            ),
+            repairs_per_run=stats["all"]["repairs"],
+            agree=agree,
+            disagree=disagree,
+        )
+    decomposition = compare_variant_log_odds(matched["unfiltered"], matched["ecra"])
+    report = dict(seeds=seeds, separately_trained=summary, unfiltered_to_ecra_log_odds={
+        key: value if value is not None and np.isfinite(value) else None
+        for key, value in decomposition.items()
+    })
+    output = Path(args.output) if args.output else work / "safeguard_summary.json"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(f"wrote safeguard summary for {len(seeds)} seeds to {output}")
+
+
+def command_compare_baselines(args, config):
+    """Appendix F: paired W-F1 comparisons against the causal baselines."""
+    if not args.baseline_run:
+        raise ValueError("compare-baselines needs at least one --baseline-run NAME=RUN_DIRECTORY")
+    reference_dir = Path(args.work) / (args.name or "ablations/base_ecra")
+    ecra_runs = read_named_prediction_runs([f"ECRA={reference_dir}"], "--name")["ECRA"]
+    baseline_runs = read_named_prediction_runs(args.baseline_run, "--baseline-run")
+    seeds = sorted(args.seeds or config["seeds"])
+    if any(seed not in run for run in (ecra_runs, *baseline_runs.values()) for seed in seeds):
+        raise ValueError("ECRA and all baselines must provide predictions for each selected seed")
+    reference = [index_prediction_turns(ecra_runs[seed]) for seed in seeds]
+    cluster_key = args.cluster_key or config["cluster_key"]
+    if any(not row.get(cluster_key) for run in reference for row in run.values()):
+        raise ValueError(f"ECRA predictions are missing the {cluster_key} cluster IDs")
+    comparisons = {}
+    for name, runs in baseline_runs.items():
+        matched = []
+        for seed, ecra in zip(seeds, reference):
+            baseline = index_prediction_turns(runs[seed])
+            if ecra.keys() != baseline.keys() or any(ecra[key]["label"] != baseline[key]["label"]
+                                                     for key in ecra):
+                raise ValueError(f"{name} and ECRA do not cover the same labeled test turns for seed {seed}")
+            matched.append([baseline[key]["prediction"] for key in ecra])
+        comparisons[name] = paired_multiseed_cluster_bootstrap_wf1_diff(
+            [list(run.values()) for run in reference], matched, cluster_key=cluster_key,
+            n_draws=args.bootstrap_draws, seed=seeds[0],
+        )
+    correction = holm_bonferroni_correction([result["pvalue"] for result in comparisons.values()])
+    for result, adjusted in zip(comparisons.values(), correction["adjusted_pvalues"]):
+        result["holm_pvalue"] = adjusted
+    report = dict(seeds=seeds, cluster_key=cluster_key, family_size=len(comparisons), comparisons=comparisons)
+    output = Path(args.output) if args.output else reference_dir / "baseline_comparison.json"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(f"wrote comparisons against {len(comparisons)} baselines to {output}")
 
 
 def command_asr_replay(args, config):
@@ -1209,7 +1322,7 @@ def command_asr_replay(args, config):
     calibrated, _ = calibrate_records(clean_raw + asr_raw, features, splits, config)
     cache_path = destination / "cache.jsonl"
     write_jsonl(cache_path, calibrated)
-    cache = load_cache(cache_path, features, config)
+    cache = load_cache(cache_path, features, config, splits=splits)
 
     test_runs = []
     skip_runs, fused_runs = [], []
@@ -1305,6 +1418,8 @@ COMMANDS = {
     "permute-fields": command_permute_fields,
     "sweep": command_sweep,
     "compare-llms": command_compare_llms,
+    "summarize-safeguards": command_summarize_safeguards,
+    "compare-baselines": command_compare_baselines,
     "asr-replay": command_asr_replay,
     "eval-external": command_eval_external,
 }
@@ -1367,6 +1482,7 @@ def main():
     )
     parser.add_argument("--filter-score-key")
     parser.add_argument("--llm-run", action="append", help="NAME=RUN_DIRECTORY for compare-llms")
+    parser.add_argument("--baseline-run", action="append", help="NAME=RUN_DIRECTORY for compare-baselines")
     parser.add_argument("--asr-features", help="Whisper transcripts and their text features for asr-replay")
     parser.add_argument("--baseline-llm", default="Qwen2.5-1.5B")
     parser.add_argument("--filter-coverage", type=float, default=0.40)

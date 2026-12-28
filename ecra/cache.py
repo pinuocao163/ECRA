@@ -7,10 +7,11 @@ import re
 import numpy as np
 import torch
 from scipy.optimize import minimize_scalar
+from scipy.special import expit
 from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import KFold
 
-from .data import LABELS, RESOURCES
+from .data import LABELS, RESOURCES, dialogue_split_index
 
 FIELD_DEFAULTS = json.loads((RESOURCES / "field_defaults.json").read_text(encoding="utf-8"))
 CLASS_DEFAULTS = {
@@ -80,29 +81,62 @@ def read_flat(text):
     return fields
 
 
-def parse_response(text, labels, default_confidence):
+def response_fields(text):
     parsed, mode = read_object(text)
     for key, value in read_flat(text).items():
         parsed.setdefault(key, value)
+    return parsed, mode
+
+
+def numeric_fields(parsed, field, keys):
+    source = parsed.get(field)
+    return [finite_number(source.get(key)) if isinstance(source, dict) else None for key in keys]
+
+
+def fit_field_defaults(training_fields, labels):
+    """Average observed fields by LLM label within the current training partition."""
+    observations = {label: [[] for _ in range(7)] for label in labels}
+    for parsed in training_fields:
+        label = normalize_label(parsed.get("label"), labels)
+        if label is None:
+            continue
+        appraisal = numeric_fields(parsed, "appraisal", APPRAISAL_KEYS)
+        hints = numeric_fields(parsed, "modality_hint", HINT_KEYS)
+        for column, value in zip(observations[label][:4], appraisal):
+            if value is not None:
+                column.append(float(np.clip(value, -1.0, 1.0)))
+        if all(value is not None and value >= 0 for value in hints) and sum(hints) > 0:
+            for column, value in zip(observations[label][4:], hints):
+                column.append(value / sum(hints))
+    defaults = {}
+    for label, columns in observations.items():
+        appraisal, hints = CLASS_DEFAULTS[label]
+        fitted = [float(np.mean(values)) if values else fallback
+                  for values, fallback in zip(columns, appraisal + hints)]
+        defaults[label] = (fitted[:4], fitted[4:])
+    return defaults
+
+
+def parse_response(text, labels, default_confidence):
+    parsed, mode = response_fields(text)
+    return normalize_response(parsed, mode, labels, default_confidence, CLASS_DEFAULTS)
+
+
+def normalize_response(parsed, mode, labels, default_confidence, class_defaults):
     label = normalize_label(parsed.get("label"), labels)
     confidence = finite_number(parsed.get("confidence"))
     confidence = default_confidence if confidence is None else confidence
     confidence = min(max(confidence, 0.0), 1.0)
-    fallback_appraisal, fallback_hints = CLASS_DEFAULTS.get(
+    fallback_appraisal, fallback_hints = class_defaults.get(
         label, ([0.0, 0.0, 0.0, confidence], [1 / 3, 1 / 3, 1 / 3])
     )
-    appraisal_source = parsed.get("appraisal")
-    appraisal_source = appraisal_source if isinstance(appraisal_source, dict) else {}
-    appraisal = []
-    for key, fallback in zip(APPRAISAL_KEYS, fallback_appraisal):
-        value = finite_number(appraisal_source.get(key))
-        appraisal.append(fallback if value is None else min(max(value, -1.0), 1.0))
-    hint_source = parsed.get("modality_hint")
-    hint_source = hint_source if isinstance(hint_source, dict) else {}
-    hints = []
-    for key, fallback in zip(HINT_KEYS, fallback_hints):
-        value = finite_number(hint_source.get(key))
-        hints.append(fallback if value is None else max(value, 0.0))
+    appraisal_values = numeric_fields(parsed, "appraisal", APPRAISAL_KEYS)
+    hint_values = numeric_fields(parsed, "modality_hint", HINT_KEYS)
+    appraisal = [fallback if value is None else min(max(value, -1.0), 1.0)
+                 for value, fallback in zip(appraisal_values, fallback_appraisal)]
+    hints = [fallback if value is None else max(value, 0.0)
+             for value, fallback in zip(hint_values, fallback_hints)]
+    used_field_defaults = None in appraisal_values or None in hint_values or sum(hints) <= 0
     if sum(hints) <= 0:
         hints = list(fallback_hints)
     total = sum(hints)
@@ -115,6 +149,7 @@ def parse_response(text, labels, default_confidence):
         hints=[value / total for value in hints],
         rationale=rationale if isinstance(rationale, str) else "",
         parse_mode=mode,
+        used_field_defaults=used_field_defaults,
     )
 
 
@@ -157,7 +192,7 @@ def fit_temperature(confidence, correct):
 
 def apply_temperature(confidence, temperature):
     scaled = logit(confidence) / temperature
-    return 1.0 / (1.0 + np.exp(-scaled))
+    return expit(scaled)
 
 
 def expected_calibration_error(probability, correct, bins=10):
@@ -176,21 +211,46 @@ def calibration_report(probability, correct):
     return dict(
         records=int(probability.size),
         ece=expected_calibration_error(probability, correct),
-        brier=float(np.mean((probability - correct) ** 2)),
+        brier=float(np.mean((probability - correct) ** 2)) if correct.size else None,
         auroc=(
             float(roc_auc_score(correct, probability))
             if 0 < correct.sum() < correct.size
             else None
         ),
-        label_accuracy=float(correct.mean()),
+        label_accuracy=float(correct.mean()) if correct.size else None,
     )
+
+
+def check_annotation_records(records, features, splits):
+    """Reject stale annotations and retrieval evidence from outside the training bank."""
+    split_of = dialogue_split_index(splits)
+    seen = set()
+    for record in records:
+        vid, turn = record["vid"], record["turn_id"]
+        if vid not in split_of or record.get("split", split_of[vid]) != split_of[vid]:
+            raise ValueError(f"Annotation split for {vid} differs from splits.json")
+        if vid not in features["labels"] or not 0 <= turn < len(features["labels"][vid]):
+            raise ValueError(f"Unknown annotation turn {vid}/{turn}")
+        if (vid, turn) in seen:
+            raise ValueError(f"Duplicate annotation for {vid}/{turn}")
+        seen.add((vid, turn))
+        for example in record.get("examples", ()):
+            source = example.get("vid")
+            if source is not None and (source == vid or split_of.get(source) != "train"):
+                raise ValueError(f"Retrieval for {vid}/{turn} uses ineligible dialogue {source}")
 
 
 def calibrate_records(raw_records, features, splits, config):
     labels = LABELS[config["dataset"]]
+    check_annotation_records(raw_records, features, splits)
+    responses = [response_fields(raw["response"]) for raw in raw_records]
+    defaults = fit_field_defaults(
+        (fields for raw, (fields, _) in zip(raw_records, responses) if raw["split"] == "train"),
+        labels,
+    )
     parsed = []
-    for raw in raw_records:
-        record = parse_response(raw["response"], labels, config["default_confidence"])
+    for raw, (fields, mode) in zip(raw_records, responses):
+        record = normalize_response(fields, mode, labels, config["default_confidence"], defaults)
         record.update(vid=raw["vid"], turn_id=raw["turn_id"], split=raw["split"])
         if record["valid"]:
             gold = int(features["labels"][raw["vid"]][raw["turn_id"]])
@@ -213,6 +273,8 @@ def calibrate_records(raw_records, features, splits, config):
         for vid in train_vids[held_index].tolist():
             fold_of[vid] = fold
         fit_records = [r for r in valid_train if r["vid"] in fit_vids]
+        if not fit_records:
+            raise ValueError(f"No valid training annotations to fit calibration fold {fold + 1}")
         temperatures.append(
             fit_temperature(
                 np.asarray([r["confidence_in"] for r in fit_records]),
@@ -234,7 +296,7 @@ def calibrate_records(raw_records, features, splits, config):
         else:
             record["confidence"] = record["confidence_mean"]
 
-    report = dict(temperatures=temperatures, splits={})
+    report = dict(temperatures=temperatures, field_defaults=defaults, splits={})
     for split in ("train", "val", "test"):
         selected = [r for r in parsed if r["valid"] and r["split"] == split]
         correct = np.asarray([r["correct"] for r in selected])
@@ -246,6 +308,7 @@ def calibrate_records(raw_records, features, splits, config):
                 np.asarray([r["confidence"] for r in selected]), correct
             ),
             invalid=sum(1 for r in parsed if not r["valid"] and r["split"] == split),
+            used_field_defaults=sum(r["used_field_defaults"] for r in selected),
             parse_modes={
                 mode: sum(
                     1 for r in parsed if r["split"] == split and r["parse_mode"] == mode
@@ -290,10 +353,12 @@ def corrupt_cognitive_turn_(cog_row, new_label, n_classes, retrieved_labels=None
     return cog_row
 
 
-def load_cache(path, features, config):
+def load_cache(path, features, config, splits=None):
     labels = LABELS[config["dataset"]]
     dimension = len(labels) + 15
     records = read_jsonl(path)
+    if splits is not None:
+        check_annotation_records(records, features, splits)
     has_sc = any(r.get("self_consistency") is not None for r in records)
     cache = {}
     for vid, sentences in features["sentences"].items():

@@ -590,6 +590,35 @@ class CacheLoading(unittest.TestCase):
 
 
 class Calibration(unittest.TestCase):
+    def test_defaults_use_observed_fields_from_training_dialogues(self):
+        vids = [f"d{i}" for i in range(7)]
+        features = synthetic_features({vid: 2 for vid in vids})
+        splits = dict(train=vids[:5], val=vids[5:6], test=vids[6:])
+        examples = [dict(score=0.5, multimodal_score=0.1, label="sad")]
+        raw = []
+        for split, group in splits.items():
+            for vid in group:
+                reply = dict(label="happy", confidence=0.9)
+                if split != "test":
+                    reply["appraisal"] = {"valence": 0.25 if split == "train" else -1.0}
+                    reply["modality_hint"] = {"text": 2, "audio": 1, "visual": 1}
+                raw.append(dict(vid=vid, turn_id=0, split=split,
+                                response=json.dumps(reply), examples=examples))
+        records, report = calibrate_records(raw, features, splits, small_config())
+        self.assertEqual(records[-1]["appraisal"][0], 0.25)
+        self.assertEqual(records[-1]["hints"], [0.5, 0.25, 0.25])
+        self.assertEqual(report["splits"]["test"]["used_field_defaults"], 1)
+        self.assertEqual(report["field_defaults"]["happy"][0][0], 0.25)
+
+        with self.assertRaisesRegex(ValueError, "ineligible dialogue"):
+            leaked = dict(raw[-1], examples=[dict(examples[0], vid=vids[5])])
+            calibrate_records(raw[:-1] + [leaked], features, splits, small_config())
+        with self.assertRaisesRegex(ValueError, "differs from splits.json"):
+            stale = dict(raw[-1], split="train")
+            calibrate_records(raw[:-1] + [stale], features, splits, small_config())
+        with self.assertRaisesRegex(ValueError, "Duplicate annotation"):
+            calibrate_records(raw + [raw[-1]], features, splits, small_config())
+
     def test_temperature_recovers_scaling(self):
         rng = np.random.RandomState(0)
         confidence = np.clip(rng.uniform(0.5, 0.999, 20000), 1e-6, 1 - 1e-6)
@@ -1007,6 +1036,25 @@ class PaperStrictAlignment(unittest.TestCase):
         self.assertEqual(large["same_turns_a_pct"], 100.0)
         self.assertEqual(large["predicted_share_pct"], 100.0)
         self.assertEqual(large["same_turns_share_pct"], 100.0)
+
+    def test_llm_tables_use_per_seed_rates_and_expose_pooled_rates(self):
+        from ecra.consensus import compare_llm_variants
+
+        first = [dict(vid="d", turn_id=i, label=0, reference_prediction=0,
+                      llm_label=int(i != 0), prediction=1, admitted=True) for i in range(4)]
+        second = [dict(row, admitted=(i == 0), prediction=int(i == 0))
+                  for i, row in enumerate(first)]
+        runs = {42: first, 43: second}
+        result = compare_llm_variants({"small": runs, "large": runs}, "small", draws=10)
+        variant = result["variants"]["small"]
+        summary = variant["summary"]
+        self.assertEqual(summary["a_pct"], 62.5)
+        self.assertEqual(summary["share_pct"], 62.5)
+        self.assertEqual(summary["same_turns_share_pct"], 62.5)
+        self.assertEqual(summary["n_agree_at_risk"], 1.0)
+        self.assertEqual(variant["pooled_rates"]["a_pct"], 40.0)
+        self.assertEqual(variant["pooled_rates"]["share_pct"], 40.0)
+        self.assertEqual(variant["pooled_rates"]["same_turns_share_pct"], 40.0)
 
     def test_validation_policy_risk_distinguishes_two_decisions(self):
         from ecra.consensus import validation_policy_risk
@@ -1906,6 +1954,47 @@ class PaperStrictAlignment(unittest.TestCase):
         )
         for token in ("filter-replay", "permute-fields", "recompute-support", "filter_intervals.py"):
             self.assertIn(token, readme)
+
+    def test_safeguard_summary_separates_retrained_variants_and_matches_labels(self):
+        import argparse
+        import tempfile
+
+        from ecra.cache import write_jsonl
+        from ecra.cli import command_summarize_safeguards
+
+        rows = [
+            dict(vid="d", turn_id=0, label=0, reference_prediction=0, llm_label=0,
+                 prediction=1, valid=True, admitted=True),
+            dict(vid="d", turn_id=1, label=0, reference_prediction=0, llm_label=1,
+                 prediction=1, valid=True, admitted=True),
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            work = Path(root)
+            for name in ("ablations/all_records_xi", "ablations/all_records_tau_xi",
+                         "ablations/no_trust_scaling", "runs"):
+                path = work / name / "42" / "test_predictions.jsonl"
+                path.parent.mkdir(parents=True)
+                records = [dict(rows[1], prediction=0, admitted=False), rows[0]] if name == "runs" else rows
+                write_jsonl(path, records)
+            args = argparse.Namespace(work=root, name=None, seeds=[42], output=None)
+            command_summarize_safeguards(args, small_config())
+            report = json.loads((work / "safeguard_summary.json").read_text(encoding="utf-8"))
+            stats = report["separately_trained"]
+            self.assertEqual(stats["unfiltered"]["consensus_breaking_share_pct"], 50.0)
+            self.assertEqual(stats["ecra"]["consensus_breaking_share_pct"], 100.0)
+            self.assertEqual(stats["ecra"]["harms_per_run"], 1.0)
+            write_jsonl(path, [dict(rows[0], label=1), rows[1]])
+            with self.assertRaisesRegex(ValueError, "different labeled test turns"):
+                command_summarize_safeguards(args, small_config())
+
+    def test_series_bootstrap_requires_series_ids(self):
+        from ecra.consensus import filter_replay_analysis
+
+        rows = self._make_rich_rows(20)
+        for row in rows:
+            row.pop("series", None)
+        with self.assertRaisesRegex(ValueError, "Missing series"):
+            filter_replay_analysis([rows], cluster_key="series")
 
     def test_tables_8_9_10_11_analyses(self):
         from ecra.consensus import (

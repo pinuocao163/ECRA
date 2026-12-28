@@ -15,6 +15,7 @@ fi
 "${PYTHON_BIN}" -m ecra generate --config "${CONFIG}" --work "${WORK}" --device "${DEVICE}" ${GENERATOR_ARGS[@]+"${GENERATOR_ARGS[@]}"} "$@"
 "${PYTHON_BIN}" -m ecra calibrate --config "${CONFIG}" --work "${WORK}" "$@"
 "${PYTHON_BIN}" -m ecra train --config "${CONFIG}" --work "${WORK}" --device "${DEVICE}" "$@"
+"${PYTHON_BIN}" -m ecra select-thresholds --config "${CONFIG}" --work "${WORK}" "$@"
 "${PYTHON_BIN}" -m ecra oof --config "${CONFIG}" --work "${WORK}" --device "${DEVICE}" ${GENERATOR_ARGS[@]+"${GENERATOR_ARGS[@]}"} "$@"
 "${PYTHON_BIN}" -m ecra replay --config "${CONFIG}" --work "${WORK}" --bootstrap-draws 10000 "$@"
 if [[ "${DATASET}" != m3ed ]]; then

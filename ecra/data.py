@@ -145,11 +145,26 @@ def prepare_m3ed_visual(features, train_vids, config, require_raw=False):
     return prepared
 
 
+def dialogue_split_index(splits):
+    """Map each dialogue to its unique split."""
+    index = {}
+    for split, vids in splits.items():
+        for vid in vids:
+            if vid in index:
+                raise ValueError(f"Dialogue {vid} appears more than once in the splits")
+            index[vid] = split
+    return index
+
+
 def make_splits(features, config):
     partitions = config.get("partitions")
     test_session = config.get("test_session")
     if test_session:
-        all_vids = sorted(set(features["development"]) | set(features["test"]))
+        if config.get("dataset", "IEMOCAP") != "IEMOCAP":
+            raise ValueError("Held-out sessions are an IEMOCAP protocol")
+        all_vids = sorted(dialogue_split_index(
+            {"development": features["development"], "test": features["test"]}
+        ))
         test_vids = sorted(vid for vid in all_vids if str(vid).startswith(str(test_session)))
         dev_vids = sorted(vid for vid in all_vids if vid not in set(test_vids))
         shuffled = (
@@ -157,8 +172,6 @@ def make_splits(features, config):
         )
         held_out = int(0.1 * len(shuffled))
         splits = dict(train=shuffled[held_out:], val=shuffled[:held_out], test=test_vids)
-        if set(splits["train"]) & set(splits["val"]):
-            raise ValueError("training and validation dialogues overlap")
         if not splits["test"]:
             raise ValueError(f"no dialogues matched test_session={test_session}")
         return splits
@@ -189,8 +202,7 @@ def make_splits(features, config):
         splits = dict(
             train=shuffled[held_out:], val=shuffled[:held_out], test=features["test"]
         )
-    if set(splits["train"]) & set(splits["val"]):
-        raise ValueError("training and validation dialogues overlap")
+    dialogue_split_index(splits)
     if set(splits["train"]) | set(splits["val"]) != set(features["development"]):
         raise ValueError("training and validation do not cover the development set")
     if set(splits["test"]) != set(features["test"]):

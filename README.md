@@ -147,6 +147,10 @@ python -m ecra train     --config configs/iemocap.json --work outputs/iemocap --
 
 Replace `iemocap` with `meld` or `m3ed` for the other corpora.
 
+After training, `python -m ecra select-thresholds --config configs/iemocap.json --work outputs/iemocap` replays the validation grid from Appendix F. It writes the validation result to `selected_thresholds.json`. The paper runs use the recorded thresholds (0.60, 0.85), including M3ED, which reuses them.
+
+Calibration estimates missing appraisal and hint defaults from the LLM's observed fields grouped by annotated class in the training dialogues. Run `calibrate` again from the original `raw_cache.jsonl` before retraining to apply this to an existing cache. Raw annotations and caches with split or retrieval identifiers inconsistent with the active partition are rejected.
+
 ### Variants and Overrides
 
 Any configuration parameter can be overridden via `--set key=json_value`:
@@ -201,6 +205,12 @@ python scripts/filter_intervals.py --run-dir outputs/m3ed/ablations/all_records_
 
 Table 7's coverage sweep targets coverage among turns at risk. Table 11 compares single-signal filters at the reliability filter's coverage, and includes the mean checkpoint step and preset steps `0.25`, `0.50`, and `0.75`. For Table 9, the label-conflict oracle gain is the number of harms on disagreements. The skipping gain is harms minus repairs on agreements.
 
+After `run_main.sh` and `run_ablations.sh`, run `summarize-safeguards` with the same config and work directory. This writes `safeguard_summary.json` for the separately trained rows of Table 1 and the comparison in Appendix B. The report pairs labeled test turns across seeds and variants. It uses `all_records_xi` for the unfiltered comparison, `all_records_tau_xi` for smaller steps, `no_trust_scaling` for the filter alone, and `runs` for ECRA. The M3ED report includes the unfiltered run and ECRA because Table 1 omits the other two retrained conditions. The fixed-checkpoint rows come from `filter-replay`. Its M3ED confidence intervals require the original series IDs.
+
+```bash
+python -m ecra summarize-safeguards --config configs/iemocap.json --work outputs/iemocap
+```
+
 ### Out-of-Fold Predictions, Matched Replays, and Diagnostics (Tables 3, 5, 12, 14; Figure 3)
 
 Generate five-fold dialogue-level OOF predictions for learned gates `(a, b, b+, c, full)` and $2 \times 2$ two-label routers. For each fold, the command builds retrieval from the fold's training dialogues, regenerates annotations, calibrates confidence, and trains the recognizer for each seed. It stores fold caches under `runs/oof_folds/` and held-out predictions under `runs/<seed>/`. Pass the same local `--generator` used for the main run. Regenerate OOF files produced with the earlier shared-cache procedure.
@@ -247,7 +257,7 @@ For the ASR row in Table 13, supply a feature pickle with Whisper-small test tra
 python -m ecra asr-replay --config configs/iemocap.json --work outputs/iemocap --asr-features data/iemocap_whisper_small_features.pkl --device cuda:0
 ```
 
-For Tables 2 and 10, train Base + ECRA for each local generator in its own work directory with the same config and seeds. Pass the five directories containing the seed runs to `compare-llms`. It joins predictions by seed, dialogue and turn ID. The shared subset contains only turns admitted with a correct reference for every LLM.
+For Tables 2 and 10, train Base + ECRA for each local generator in its own work directory with the same config and seeds. Pass the five directories containing the seed runs to `compare-llms`. It joins predictions by seed, dialogue and turn ID. The shared subset contains only turns admitted with a correct reference for every LLM. The `summary` uses means of per-seed ratios for this comparison as specified in Appendix B. The report also provides `pooled_rates` for the pooled-count convention used in Appendix E.
 
 ```bash
 python -m ecra compare-llms --config configs/iemocap.json --work outputs/iemocap \
@@ -291,7 +301,7 @@ DATASET=m3ed    bash scripts/run_replay.sh
 
 | Paper Artifact | Primary Command / Script |
 |---|---|
-| Table 1, Table 7, Table 8, Table 9, Table 11, Figure 1 (filter replay, repairs/net, skip vs. conflict oracle, alternative filters, constant step, coverage sweep, log-odds decomposition) | `python -m ecra self-consistency` + `python -m ecra filter-replay --name ablations/all_records_xi` + `scripts/run_ablations.sh` |
+| Tables 1, 7, 8, 9 and 11, Figure 1 (filter replay, separately retrained safeguards, repairs, conflict oracle, and coverage) | `scripts/run_ablations.sh`, `self-consistency`, `filter-replay --name ablations/all_records_xi`, and `summarize-safeguards` |
 | Table 2, Table 10 (multi-LLM sweep and per-run counts on Base + ECRA) | `run_main.sh` with `--set 'backbone="base"'` and `GENERATOR=<model_path>`, followed by `compare-llms` |
 | Table 3, Table 5, Table 12, Table 14, Figure 3 (pooled break-even + validation $p^*$ CI, policies, gates, routers, calibration, VoA) | `bash scripts/run_main.sh` (`replay_summary.json`, `replay_aggregate.json`) |
 | Tables 4, 12 and 13 (degradation, validation risk, and reruns) | `sweep` for fixed-layer replay and validation risk, `sweep --recompute-mode checkpoint` for the layer rerun, and `asr-replay` for the Whisper shift |
@@ -299,7 +309,15 @@ DATASET=m3ed    bash scripts/run_replay.sh
 | Appendix E & F (`Where the proposal breaks a label`, `Shared retrieval`, `Causal audit`) | `python -m ecra permute-fields`, `prompts --bank-half first` + `recompute-support --bank-half second`, `python -m ecra causal-audit` |
 | Figure 5(a) (IEMOCAP Sessions 1–4 LOSO + stratified pooled CI) | `run_main.sh` with `--set 'test_session="Ses01"'`..`"Ses04"` + `pooled_session_bootstrap_wf1_diff` |
 | Figure 5(b), Appendix E (`M3ED results`, Macro-F1 & Bonferroni CIs) | `DATASET=m3ed bash scripts/run_main.sh` (`replay_aggregate.json`) |
-| Table 16 (causal baselines, Holm correction, and Base + ECRA) | `run_ablations.sh` trains the included backbones and `ablations/base_ecra`. Supply baseline predictions from the separately trained implementations for the comparison. |
+| Table 16 (causal baselines, Holm correction, and Base + ECRA) | `run_ablations.sh` trains the included backbones and `ablations/base_ecra`. Run `compare-baselines` with the exported predictions for the causal baselines. |
+
+For Table 16, each baseline directory must contain `<seed>/test_predictions.jsonl` with `vid`, `turn_id`, `label`, and `prediction` for the same test turns as Base + ECRA. Pass one `--baseline-run NAME=DIRECTORY` per model. The command pairs turns and seeds, reports W-F1 differences with dialogue-level bootstrap intervals, and applies Holm correction over the supplied family. Pass all nine baseline runs for the paper's family.
+
+```bash
+python -m ecra compare-baselines --config configs/iemocap.json --work outputs/iemocap \
+  --baseline-run SDT=outputs/iemocap/ablations/sdt_standalone \
+  --baseline-run PCGNet=outputs/iemocap/ablations/pcgnet_standalone
+```
 
 ### Unit Tests
 

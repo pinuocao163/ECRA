@@ -18,6 +18,7 @@
     "cues": "array[3] float ([g_pos, g_low, g_ctrl]; present when valid=true)",
     "examples": "array[K] object (retrieved training examples with vid, turn_id, label, score, text_score, multimodal_score; present when valid=true)",
     "rationale": "string (free-text justification kept for inspection and never fed to the model)",
-    "parse_mode": "json | braces | flat"
+    "parse_mode": "json | braces | flat",
+    "used_field_defaults": "boolean (whether any appraisal or modality hint used a default)"
   }
 }
