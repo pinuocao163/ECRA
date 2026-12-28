@@ -1028,7 +1028,8 @@ class PaperStrictAlignment(unittest.TestCase):
         rows = [dict(vid="dialogue", turn_id=i, label=0, reference_prediction=0,
                      llm_label=llm, prediction=pred, admitted=True)
                 for i, (llm, pred) in enumerate(((0, 0), (1, 1), (0, 1)))]
-        alternate = [dict(rows[2], admitted=False, prediction=0), dict(rows[1], llm_label=0), rows[0]]
+        alternate = [dict(rows[2], admitted=False, prediction=0), dict(rows[1], llm_label=0, prediction=0),
+                     dict(rows[0], prediction=1)]
         report = compare_llm_variants({"small": {42: rows}, "large": {42: alternate}}, "small", draws=10)
         small, large = [report["variants"][name]["summary"] for name in ("small", "large")]
         self.assertEqual(small["same_turns_count"], 2)
@@ -1036,6 +1037,9 @@ class PaperStrictAlignment(unittest.TestCase):
         self.assertEqual(large["same_turns_a_pct"], 100.0)
         self.assertEqual(large["predicted_share_pct"], 100.0)
         self.assertEqual(large["same_turns_share_pct"], 100.0)
+        contrasts = report["variants"]["large"]["agreement_harm_rate_minus_baseline_pp"]
+        self.assertEqual(contrasts["shared_agreements"], dict(estimate=100.0, ci95=[100.0, 100.0]))
+        self.assertEqual(contrasts["all_admitted_agreements"], dict(estimate=0.0, ci95=[0.0, 0.0]))
 
     def test_llm_tables_use_per_seed_rates_and_expose_pooled_rates(self):
         from ecra.consensus import compare_llm_variants
@@ -1064,7 +1068,40 @@ class PaperStrictAlignment(unittest.TestCase):
         degraded = (np.array([True, True]), np.array([0, 1]), np.array([0, 0]))
         result = validation_policy_risk([rows], [[degraded]], test_delta_acc=0.4, draws=10)
         self.assertEqual(result["forecast"], dict(wrong_choice_pct=0.0, expected_loss_pp=0.0))
+        self.assertEqual(result["direct_acc"], dict(wrong_choice_pct=100.0, expected_loss_pp=0.4))
         self.assertEqual(result["direct_wf1"], dict(wrong_choice_pct=100.0, expected_loss_pp=0.4))
+
+        rows = [dict(vid="d", label=y, reference_prediction=b, llm_label=b, prediction=0, admitted=True)
+                for y, b in ((0, 1), (0, 0), (1, 1))]
+        result = validation_policy_risk([rows], [None], test_delta_acc=0.4, test_delta_wf1=0.65, draws=10)
+        self.assertEqual(result["forecast"], result["direct_acc"])
+        self.assertEqual(result["direct_acc"]["wrong_choice_pct"], 100.0)
+        self.assertEqual(result["direct_acc"]["expected_loss_wf1_pp"], 0.65)
+        self.assertEqual(result["direct_wf1"]["wrong_choice_pct"], 0.0)
+        self.assertEqual(result["direct_wf1"]["expected_loss_wf1_pp"], 0.0)
+
+    def test_filter_and_skip_net_contrasts_use_repairs_and_harms(self):
+        from ecra.consensus import filter_replay_analysis
+
+        cases = [(0, 0, 1, .9), (1, 0, 0, .9), (0, 0, 1, .7), (1, 0, 0, .7), (0, 1, 1, .7)]
+        rows = [dict(vid="d", label=0, reference_prediction=b, llm_label=l,
+                     prediction=f, gamma=gamma, rho=.7) for b, l, f, gamma in cases]
+        report = filter_replay_analysis([rows], draws=10)["filter_and_skip"]
+        self.assertEqual(report["net_correct_per_run"],
+                         dict(all_fuse=-1.0, all_skip=1.0, admitted_fuse=0.0, admitted_skip=1.0))
+        self.assertEqual(report["contrasts"]["combined_minus_filtering"], dict(estimate=1.0, ci95=[1.0, 1.0]))
+        self.assertAlmostEqual(report["combined_share_of_separate_gains_pct"], 100 * 2 / 3)
+
+    def test_external_skip_scores_full_test_set(self):
+        from ecra.consensus import evaluate_external_predictions
+
+        agreement = dict(vid="a", label=0, reference_prediction=0, llm_label=0, prediction=1)
+        invalid = dict(vid="b", label=0, reference_prediction=1, prediction=0, valid=False)
+        report = evaluate_external_predictions([[agreement, invalid]], n_draws=10)
+        self.assertAlmostEqual(report["default_wf1"], 100 * 2 / 3)
+        self.assertEqual(report["skip_wf1"], 100.0)
+        self.assertEqual(report["agreement_share_pct"], 50.0)
+        self.assertEqual(report["skip_minus_default_ci"]["n_clusters"], 2)
 
     def test_asr_features_replace_only_test_text_and_compute_corpus_wer(self):
         from ecra.data import replace_test_transcripts
@@ -1210,6 +1247,7 @@ class PaperStrictAlignment(unittest.TestCase):
                     reference_prediction=b,
                     prediction=f,
                     llm_label=llm,
+                    retrieved_labels=[y, (y + 1) % n_classes, (y + 1) % n_classes, b, llm],
                     llm_prior=prior,
                     agreement=(b == llm),
                     admitted=True,
@@ -1283,15 +1321,21 @@ class PaperStrictAlignment(unittest.TestCase):
         self.assertTrue(torch.allclose(target[..., :3] / (1 - target[..., 3:]).clamp_min(1e-6), torch.full_like(target[..., :3], 1 / 3), atol=1e-5))
 
     def test_frozen_backbone_stays_in_eval_mode_after_train(self):
-        cfg = dict(small_config(), backbone="sdt", freeze_backbone=True)
+        cfg = dict(small_config(), backbone="sdt", freeze_backbone=True, dropout=0.5)
         model = ECRA(cfg)
         model.train(True)
         self.assertFalse(model.branches.training)
         self.assertFalse(model.projections.training)
+        self.assertFalse(model.input_dropout.training)
         self.assertFalse(model.sdt_branch_gates.training)
         self.assertFalse(model.sdt_last_gate.training)
         self.assertFalse(model.classifier.training)
         self.assertTrue(model.psi.training)
+        batch = synthetic_batch(cfg, seed=7)
+        with torch.no_grad():
+            train_reference = model(batch)["base_logits"]
+            eval_reference = model.eval()(batch)["base_logits"]
+        self.assertTrue(torch.equal(train_reference, eval_reference))
 
     def test_pcgnet_has_no_dead_parameters(self):
         cfg = dict(small_config(), backbone="pcgnet")
@@ -1945,13 +1989,22 @@ class PaperStrictAlignment(unittest.TestCase):
                 corruption_rates=[0.0, 0.20, 0.50],
                 perturbation_seeds=[2026, 2027],
             )
+            predictions = work / "runs" / "42" / "test_predictions.jsonl"
+            with_evidence = predictions.read_text(encoding="utf-8")
+            without_evidence = [{key: value for key, value in row.items() if key != "retrieved_labels"} for row in r1]
+            predictions.write_text("".join(json.dumps(row) + "\n" for row in without_evidence), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Missing retrieved labels"):
+                command_sweep(args_sw, cfg)
+            predictions.write_text(with_evidence, encoding="utf-8")
             command_sweep(args_sw, cfg)
             sw = json.loads((work / "runs" / "crossover_sweep.json").read_text(encoding="utf-8"))
             self.assertIn("per_seed", sw)
             self.assertIn("summary", sw)
             self.assertEqual(len(sw["summary"]["levels"]), 3)
             self.assertIn("obs_delta_wf1_ci95", sw["summary"]["levels"][0])
-            self.assertIn("direct_wf1", sw["summary"]["levels"][0]["validation_policy_risk"])
+            risk = sw["summary"]["levels"][0]["validation_policy_risk"]
+            for name in ("forecast", "direct_acc", "direct_wf1"):
+                self.assertIn("expected_loss_wf1_pp", risk[name])
 
     def test_readme_matches_paper_title_and_artifacts(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
@@ -2197,6 +2250,10 @@ class PaperStrictAlignment(unittest.TestCase):
             self.assertIn("a_pct", af[key])
             self.assertIn("share_pct", af[key])
         self.assertAlmostEqual(af["ecra"]["a_pct"], af["ecra_constant_step"]["a_pct"], places=8)
+        self.assertAlmostEqual(
+            af["learned_minus_mean_step_delta_q_agree"]["estimate"],
+            af["ecra"]["delta_q_agree"] - af["ecra_constant_step"]["delta_q_agree"],
+        )
         for step in ("0.25", "0.50", "0.75"):
             self.assertEqual(af[f"ecra_step_{step}"]["step"], float(step))
             self.assertEqual(af[f"ecra_step_{step}"]["a_pct"], af["ecra"]["a_pct"])
@@ -2359,6 +2416,7 @@ class PaperStrictAlignment(unittest.TestCase):
                         reference_prediction=0,
                         prediction=1 if harm else 0,
                         llm_label=0,
+                        retrieved_labels=[0, 0, 0, 1, 1],
                         agreement=True,
                         admitted=True,
                         valid=True,
@@ -2387,6 +2445,7 @@ class PaperStrictAlignment(unittest.TestCase):
                         reference_prediction=0,
                         prediction=1 if rep else 0,
                         llm_label=0,
+                        retrieved_labels=[0, 0, 0, 1, 1],
                         agreement=True,
                         admitted=True,
                         valid=True,

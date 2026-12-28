@@ -13,14 +13,14 @@ Across IEMOCAP, MELD, and held-out Mandarin M3ED, replaying the reliability filt
 The codebase implements the accounting, formal diagnostics, and fusion testbed presented in Section 3 and Appendices A–F of the paper:
 
 - **Reliability Selection and LLM Accuracy (Section 3.1, Eq. 1; Appendix A, Proposition 2, Eq. 8):** Evaluates the consensus-breaking share odds $(a / (1 - a)) \cdot (q_= / q_{\ne})$, the log-odds decomposition $\Delta\operatorname{logit}(\mathrm{Share}) = \Delta_{\mathrm{sel}} + \Delta_{\mathrm{rate}}$ with paired cluster-bootstrap CIs, and Eq. 1 share predictions across LLMs.
-- **Break-Even Odds (Section 3.2, Eq. 2; Appendix A, Proposition 1, Eq. 7):** Pools counts across seeds to estimate $p$, $r$, $q$, and $p^* = r / (r + q)$, with 10,000-draw paired cluster-bootstrap 95% CIs. Table 4 uses clean proposals and steps throughout the degradation sweep (10 draws, seeds `2026–2035`). Table 12 compares two ways to choose a policy on validation data. Table 13 adds fusion-layer and ASR reruns.
+- **Break-Even Odds (Section 3.2, Eq. 2; Appendix A, Proposition 1, Eq. 7):** Pools counts across seeds to estimate $p$, $r$, $q$, and $p^* = r / (r + q)$, with 10,000-draw paired cluster-bootstrap 95% CIs. Table 4 uses clean proposals and steps throughout the degradation sweep (10 draws, seeds `2026–2035`). Table 12 compares the forecast with direct validation selection by accuracy and by W-F1. Table 13 adds fusion-layer and ASR reruns.
 - **Breaking Condition and Consensus-Preserving Step (Section 3.3, Eq. 3; Appendix A, Proposition 3):** Audits logit-segment updates $z^{\mathrm{final}} = (1 - \eta) z^{\mathrm{base}} + \eta z^{\mathrm{rel}}$, measures proposal lead loss and within-label appraisal/hint permutations, and implements the margin-dependent step cap $\tilde\eta = \min(\eta, (1 - \varepsilon)\eta^*)$ on agreements.
 - **Value of Agreement (Section 3.4; Appendix A, Proposition 4, Eq. 9):** Quantifies margin-quartile contrasts, joint class-and-margin standardized contrasts, and $\mathrm{VoA}$ relative to confidence-only policies.
-- **Skipping Agreements and ECRA Testbed (Sections 3.5–3.7, Eqs. 4–6, Figure 2; Appendix F, Eqs. 10–11):**
+- **Skipping Agreements and ECRA Testbed (Sections 3.5–3.7, Eqs. 4–6, Figure 2; Appendix F, Eqs. 11–12):**
   - Causal multimodal backbones: causal **SDT** (default), **Base**, and causal **PCGNet** (unidirectional GRUs + causal speaker-addressee persona refinement + causal multi-relational cross-task graph for MERC & emotion shift detection + shift-aware contrastive loss).
   - Dual-cue causal retrieval ($K = 5$, window $w = 3$, $\lambda = 0.7$, TF–IDF + standardized audio-visual statistics; Jieba word + character unigrams/bigrams on M3ED).
   - Offline LLM structured annotation generation, stochastic self-consistency sampling (`self-consistency`), and 5-fold dialogue-level temperature scaling for calibrated confidence $\gamma_i$.
-  - Learned evidence support $\rho_i$, hard admission $A_i = M_i^{\mathrm{cache}} \mathbb{I}(\rho_i \ge \delta_\rho) \mathbb{I}(\gamma_i \ge \delta_\gamma)$ (Eq. 4), trust $\tau_i = \gamma_i (1 - \alpha + \alpha \rho_i)$ (Eq. 5), and trust-bounded residual update $h_i^{\mathrm{final}} = h_i^{\mathrm{base}} + A_i \tau_i \xi_i (h_i^{\mathrm{rel}} - h_i^{\mathrm{base}})$ (Eq. 6, Eq. 10).
+  - Learned evidence support $\rho_i$, hard admission $A_i = M_i^{\mathrm{cache}} \mathbb{I}(\rho_i \ge \delta_\rho) \mathbb{I}(\gamma_i \ge \delta_\gamma)$ (Eq. 4), trust $\tau_i = \gamma_i (1 - \alpha + \alpha \rho_i)$ (Eq. 5), and trust-bounded residual update $h_i^{\mathrm{final}} = h_i^{\mathrm{base}} + A_i \tau_i \xi_i (h_i^{\mathrm{rel}} - h_i^{\mathrm{base}})$ (Eq. 6) with the step modulator in Eq. 11.
   - Inference-time disagreement-only skipping (`ECRA+Dis.`, Section 3.5) and agreement-aware training controls (`skip_agreements=true`, `consensus_preserving=true`, consistency loss `lambda_con`, Appendix E).
 - **Matched Replays, Controls, and Audits (Section 4, Appendices B–F):** Reliability-filter replay across coverage levels (`100%/80%/60%/ECRA/20%`), alternative filters, fixed-checkpoint policy replays, OOF utility gates and two-label routers, disagreement and calibration diagnostics, fixed-layer degradation and a layer-rerun control, field permutations, disjoint-bank verification, causal audits, external prediction analysis, and paired dialogue- or series-level inference.
 
@@ -174,6 +174,8 @@ Any configuration parameter can be overridden via `--set key=json_value`:
 
 The paper's E2E Gate uses the reference vector, the projected cache, and the cache vector for both the proposal and the gate. Retrain older E2E Gate checkpoints to reproduce this configuration.
 
+For the Direct LLM and logit fusion rows of Table 15, `run_ablations.sh` replays policies on the frozen standalone SDT reference. The replay uses the admitted set from the frozen-SDT run and selects the logit weight on validation W-F1. With existing frozen-SDT predictions, run `python -m ecra replay --config configs/iemocap.json --work outputs/iemocap --name ablations/frozen_sdt` and read `policy_means` in its `replay_aggregate.json`.
+
 ## 7. Evaluation
 
 ### Checkpoint Evaluation, Aggregation, and Threshold Selection
@@ -205,6 +207,8 @@ python scripts/filter_intervals.py --run-dir outputs/m3ed/ablations/all_records_
 ```
 
 Table 7's coverage sweep targets coverage among turns at risk. Table 11 compares single-signal filters at the reliability filter's coverage, and includes the mean checkpoint step and preset steps `0.25`, `0.50`, and `0.75`. For Table 9, the label-conflict oracle gain is the number of harms on disagreements. The skipping gain is harms minus repairs on agreements.
+
+`filter_and_skip` gives the four fixed-checkpoint net-correct counts in Table 1 and paired 95% intervals for skipping versus filtering and for combining the safeguards versus filtering. `alternative_filters.learned_minus_mean_step_delta_q_agree` gives the paired change in the admitted-minus-blocked agreement harm-rate gap in Table 11.
 
 After `run_main.sh` and `run_ablations.sh`, run `summarize-safeguards` with the same config and work directory. This writes `safeguard_summary.json` for the separately trained rows of Table 1 and the comparison in Appendix B. The report pairs labeled test turns across seeds and variants. It uses `all_records_xi` for the unfiltered comparison, `all_records_tau_xi` for smaller steps, `no_trust_scaling` for the filter alone, and `runs` for ECRA. The M3ED report includes the unfiltered run and ECRA because Table 1 omits the other two retrained conditions. The fixed-checkpoint rows come from `filter-replay`. Its M3ED confidence intervals require the original series IDs.
 
@@ -250,7 +254,9 @@ python -m ecra causal-audit     --config configs/iemocap.json --work outputs/iem
 python -m ecra eval-external    --config configs/iemocap.json --work outputs/mkfm --name runs --filter-score-key confidence --filter-coverage 0.40 --bootstrap-draws 10000
 ```
 
-For Table 12, `crossover_sweep.json` reports the validation-bootstrap wrong-choice probability and expected loss at each fixed-layer degradation level. Each draw samples validation dialogues with all seeds together. The forecast combines pooled clean validation repair and harm rates with validation agreement accuracy at that level. The other decision uses the higher validation W-F1, with ties retaining ordinary ECRA.
+For Table 12, `crossover_sweep.json` reports `forecast`, `direct_acc`, and `direct_wf1` under `validation_policy_risk` for each fixed-layer degradation level. Each draw samples validation dialogues with all seeds together. The forecast combines pooled clean validation repair and harm rates with validation agreement accuracy at that level. Direct selection evaluates both policies using the corresponding validation metric. Ties retain ordinary ECRA. `wrong_choice_pct` and `expected_loss_pp` use test accuracy. `expected_loss_wf1_pp` uses test W-F1.
+
+Cache-label degradation uses the neighbor labels from `cache.jsonl`, `--cache-file`, or `retrieved_labels` in exported predictions. If all retrieved labels equal the excluded class, the replacement is sampled uniformly from the remaining classes using the perturbation seed.
 
 For the ASR row in Table 13, supply a feature pickle with Whisper-small test transcripts and the RoBERTa-large features extracted from those transcripts. Use the same dialogue and utterance IDs as the clean pickle. The rerun replaces test text, regenerates its annotations with the clean training bank and calibration, and runs the clean fusion checkpoints on those inputs. The report gives corpus-level WER with case and punctuation normalized, the forecast using ASR reference accuracy, and the observed improvement from skipping.
 
@@ -258,7 +264,7 @@ For the ASR row in Table 13, supply a feature pickle with Whisper-small test tra
 python -m ecra asr-replay --config configs/iemocap.json --work outputs/iemocap --asr-features data/iemocap_whisper_small_features.pkl --device cuda:0
 ```
 
-For Tables 2 and 10, train Base + ECRA for each local generator in its own work directory with the same config and seeds. Pass the five directories containing the seed runs to `compare-llms`. It joins predictions by seed, dialogue and turn ID. The shared subset contains only turns admitted with a correct reference for every LLM. The `summary` uses means of per-seed ratios for this comparison as specified in Appendix B. The report also provides `pooled_rates` for the pooled-count convention used in Appendix E.
+For Tables 2 and 10, train Base + ECRA for each local generator in its own work directory with the same config and seeds. Pass the five directories containing the seed runs to `compare-llms`. It joins predictions by seed, dialogue and turn ID. The shared subset contains only turns admitted with a correct reference for every LLM. The `summary` uses means of per-seed ratios for this comparison as specified in Appendix B. `agreement_harm_rate_minus_baseline_pp` gives paired confidence intervals on the full admitted agreement sets and on turns where every LLM confirms the correct reference. The report also provides `pooled_rates` for the pooled-count convention used in Appendix E.
 
 ```bash
 python -m ecra compare-llms --config configs/iemocap.json --work outputs/iemocap \

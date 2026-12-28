@@ -671,6 +671,7 @@ def evaluate_checkpoint_degradation_sweep(
     val_retrieved_labels=None,
     corruption_target="non_gold",
     return_draw_predictions=False,
+    require_retrieval_evidence=False,
 ):
     """Jointly degrade reference logits and cached LLM labels with full fusion-layer recomputation.
 
@@ -748,6 +749,7 @@ def evaluate_checkpoint_degradation_sweep(
             corruption_target=corruption_target,
             return_draw_predictions=return_draw_predictions,
             recompute_fn=_recompute_fusion,
+            require_retrieval_evidence=require_retrieval_evidence,
         ),
         test_rows,
     )

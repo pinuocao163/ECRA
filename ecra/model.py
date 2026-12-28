@@ -166,6 +166,7 @@ class ECRA(nn.Module):
     def set_backbone_frozen(self, frozen=True):
         modules = [
             self.projections,
+            self.input_dropout,
             self.position,
             self.speaker,
             self.base_gate,

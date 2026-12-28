@@ -948,6 +948,7 @@ def command_replay(args, config):
         agg["clean_validation_policy_risk"] = validation_policy_risk(
             val_runs_all, [None] * len(val_runs_all), obs, cluster_key=effective_cluster,
             draws=args.bootstrap_draws, seed=boot_seed,
+            test_delta_wf1=policy_means["skip_agreements"]["weighted_f1"] - policy_means["default_ecra"]["weighted_f1"],
         )
     if effective_cluster == "series":
         agg["series_exact_tests"] = series_exact_tests(
@@ -1192,6 +1193,7 @@ def command_sweep(args, config):
                 retrieved_labels=retrieved_labels,
                 corruption_target=getattr(args, "corruption_target", "non_gold"),
                 return_draw_predictions=True,
+                require_retrieval_evidence=True,
             )
             del model
             torch.cuda.empty_cache()
@@ -1208,6 +1210,7 @@ def command_sweep(args, config):
                 corruption_target=getattr(args, "corruption_target", "non_gold"),
                 return_draw_predictions=True,
                 return_validation_draws=True,
+                require_retrieval_evidence=True,
             )
         draw_preds = sw.pop("draw_predictions")
         for lvl, draws in sw.pop("validation_draws", {}).items():
@@ -1282,6 +1285,7 @@ def command_sweep(args, config):
             entry_agg["validation_policy_risk"] = validation_policy_risk(
                 val_runs_all, level_val_preds[lvl_name], entry_agg["obs_delta_acc"],
                 cluster_key=eff_cluster, draws=args.bootstrap_draws, seed=config["seeds"][0],
+                test_delta_wf1=entry_agg["obs_delta_wf1"],
             )
         agg_levels.append(entry_agg)
 
@@ -1414,11 +1418,14 @@ def command_summarize_safeguards(args, config):
             agree=float(100.0 * (1.0 - entry["agree"]["harms"] / unf["agree"]["harms"])) if unf["agree"]["harms"] > 0 else 0.0,
             disagree=float(100.0 * (1.0 - entry["disagree"]["harms"] / unf["disagree"]["harms"])) if unf["disagree"]["harms"] > 0 else 0.0,
         )
-    decomposition = compare_variant_log_odds(matched["unfiltered"], matched["ecra"])
-    report = dict(seeds=seeds, separately_trained=summary, unfiltered_to_ecra_log_odds={
-        key: value if value is not None and np.isfinite(value) else None
-        for key, value in decomposition.items()
-    })
+    report = dict(seeds=seeds, separately_trained=summary)
+    for variant in ("ecra", "filter_only"):
+        if variant in matched:
+            decomposition = compare_variant_log_odds(matched["unfiltered"], matched[variant])
+            report[f"unfiltered_to_{variant}_log_odds"] = {
+                key: value if value is not None and np.isfinite(value) else None
+                for key, value in decomposition.items()
+            }
     output = Path(args.output) if args.output else work / "safeguard_summary.json"
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(report, indent=2), encoding="utf-8")
