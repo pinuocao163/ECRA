@@ -406,6 +406,9 @@ def split_training_halves(train_vids, seed=42):
     return ordered[:mid], ordered[mid:]
 
 
+EXAMPLE_FIELDS = ("vid", "turn_id", "label", "score", "text_score", "multimodal_score")
+
+
 def recompute_support_with_bank(records, retrieval):
     updated = []
     for record in records:
@@ -413,7 +416,7 @@ def recompute_support_with_bank(records, retrieval):
         if rec.get("valid"):
             _, _, examples = retrieval.retrieve(rec["vid"], rec["turn_id"])
             rec["support"] = support_fields(examples, rec["label"])
-            rec["examples"] = examples
+            rec["examples"] = [{key: ex[key] for key in EXAMPLE_FIELDS} for ex in examples]
         updated.append(rec)
     return updated
 

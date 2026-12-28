@@ -17,7 +17,7 @@ for session in Ses01 Ses02 Ses03 Ses04 Ses05; do
             --set "test_session=\"$session\"")
     "${PYTHON_BIN}" -m ecra splits "${COMMON[@]}"
     "${PYTHON_BIN}" -m ecra prompts "${COMMON[@]}"
-    "${PYTHON_BIN}" -m ecra generate "${COMMON[@]}" --device "${DEVICE}" "${GENERATOR_ARGS[@]}"
+    "${PYTHON_BIN}" -m ecra generate "${COMMON[@]}" --device "${DEVICE}" ${GENERATOR_ARGS[@]+"${GENERATOR_ARGS[@]}"}
     "${PYTHON_BIN}" -m ecra calibrate "${COMMON[@]}"
     "${PYTHON_BIN}" -m ecra train "${COMMON[@]}" --device "${DEVICE}"
     "${PYTHON_BIN}" -m ecra train "${COMMON[@]}" --device "${DEVICE}" --base-only

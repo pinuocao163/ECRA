@@ -71,6 +71,7 @@ Core dependencies listed in [requirements.txt](requirements.txt): `numpy`, `scip
 ├── scripts/
 │   ├── filter_intervals.py
 │   ├── run_ablations.sh
+│   ├── run_heldout.sh
 │   ├── run_main.sh
 │   └── run_replay.sh
 ├── tests/
@@ -86,12 +87,12 @@ Core dependencies listed in [requirements.txt](requirements.txt): `numpy`, `scip
 - `ecra/data.py`: Dataset loading, dialogue-level split construction (including MELD partitions, M3ED JSON splits, and IEMOCAP leave-one-session-out), confusable pair ranking, and training-only visual PCA helper.
 - `ecra/retrieval.py`: Causal dual-cue retrieval (English word n-gram TF–IDF and M3ED Jieba + character n-gram TF–IDF) and prompt rendering (`original`, `no_av`, `reordered`).
 - `ecra/generation.py`: Greedy BF16 offline annotation generation and stochastic self-consistency sampling (`sample_self_consistency`) via Hugging Face `transformers`.
-- `ecra/cache.py`: Response parsing, fallback defaults, 5-fold temperature calibration, cognitive vector construction, single-turn cognitive corruption (`corrupt_cognitive_turn_`), disjoint-half bank splitting & support recomputation, and cache corruption (`label_only`, `consistent`, `evidence_aligned`).
+- `ecra/cache.py`: Response parsing, fallback defaults, 5-fold temperature calibration, cognitive vector construction, single-turn cognitive corruption (`corrupt_cognitive_turn_`), disjoint-half bank splitting & support recomputation, and cache corruption (`label_only`, `consistent`, `evidence_aligned`, `evidence_label_only`).
 - `ecra/layers.py`, `ecra/model.py`, `ecra/losses.py`: Causal backbones (`sdt`, `base`, full causal `pcgnet` with persona-addressee refinement, causal cross-task relational graph, emotion-shift detection head, and shift-aware contrastive loss), ECRA and baseline fusion layers (`e2e_gate`, `e2e_eta_gate`, `trust_mlp`, `no_trust_scaling`, `fixed_cap`, `logit_fusion`), `fuse_from_encoded` for checkpoint-faithful degradation recomputation, consensus-preserving step, and supervised/auxiliary/consistency objectives.
 - `ecra/engine.py`: Deterministic training, validation checkpoint selection, prediction/diagnostic logging, validation threshold selection, within-label appraisal/hint permutation audits, strict causal audit (`run_causal_audit`), and checkpoint-recomputed degradation sweeps (`evaluate_checkpoint_degradation_sweep`).
 - `ecra/consensus.py`: Propositions 1–4 diagnostics, unified pooled multi-seed break-even stats (`pooled_break_even_stats`, `pooled_odds_and_lambda`, `validation_breakeven_ci`), reliability-filter replay, alternative filters, cross-variant & filter log-odds decomposition, Eq. 1 multi-LLM share predictions, matched policy replays, learned gates `(a, b, b+, c, full)`, $2 \times 2$ two-label routers, disagreement selection & oracle diagnostics, conditional calibration & raw-$\gamma$ Brier audits, degradation sweeps, external model evaluation & reliability-filter replay (`evaluate_external_predictions`, `external_filter_replay`, `fit_frozen_prefusion_reference_head`), CREMA-D unimodal break-rate audit, paired multi-seed cluster-bootstrap CIs (W-F1 & Macro-F1), stratified LOSO session bootstrap, Bonferroni/Holm corrections, and M3ED exact sign/sign-flip tests.
 - `ecra/cli.py`: Unified command-line entry point (`python -m ecra <command>`).
-- `scripts/`: End-to-end execution scripts for main runs, ablations, replays, and standalone filter-replay intervals (`filter_intervals.py`).
+- `scripts/`: End-to-end execution scripts for main runs (`run_main.sh`), ablations (`run_ablations.sh`), replays (`run_replay.sh`), IEMOCAP held-out sessions (`run_heldout.sh`), and standalone filter-replay intervals (`filter_intervals.py`).
 - `tests/test_ecra.py`: Unit test suite verifying causal isolation, equations, parameter counts, calibration, filter replay, log-odds decomposition, joint degradation sweeps, replays, gates, routers, permutations, and configuration fidelity.
 
 ## 5. Data Preparation
@@ -220,7 +221,7 @@ python -m ecra oof    --config configs/iemocap.json --work outputs/iemocap --dev
 python -m ecra replay --config configs/iemocap.json --work outputs/iemocap --bootstrap-draws 10000
 ```
 
-`replay_summary.json` stores per-seed breakdowns (consensus breaking, Propositions 1–4 diagnostics, margin quartiles and $\mathrm{VoA}$, validation forecasts, matched policy replays, learned gates, two-label routers at fixed `0.50` and validation-tuned thresholds, disagreement selection & oracle diagnostics, matched-rate adoption, and conditional calibration / Brier audits on $S_{\mathrm{ECRA}}$). `replay_aggregate.json` stores unified pooled multi-seed break-even stats (`pooled_test_odds_and_lambda`, `pooled_val_agreements`, `validation_breakeven_ci`), paired cluster-bootstrap 95% CIs for Table 5 / Table 14 contrasts (W-F1, Macro-F1, and Bonferroni-adjusted intervals), and (on M3ED) exact two-sided sign-flip and sign tests across the 11 series.
+`replay_summary.json` stores per-seed breakdowns (consensus breaking, Propositions 1–4 diagnostics, margin quartiles and $\mathrm{VoA}$, validation forecasts, matched policy replays, learned gates, two-label routers at the fixed `0.50` threshold plus optional validation-tuned diagnostics, disagreement selection & oracle diagnostics, matched-rate adoption, and conditional calibration / Brier audits on $S_{\mathrm{ECRA}}$). `replay_aggregate.json` stores unified pooled multi-seed break-even stats (`pooled_test_odds_and_lambda`, `pooled_val_agreements`, `validation_breakeven_ci`, `validation_check_error`), pooled midpoint, Proposition 3, disagreement-selection, and calibration summaries (`midpoint_decomposition`, `breaking_condition_pooled`, `disagreement_selection_pooled`, `conditional_calibration_mean`, `policy_means`, `skip_high_margins_undone`), paired cluster-bootstrap 95% CIs for Table 5 / Table 14 / Appendix D contrasts (`skip_minus_ecra`, `skip_minus_full_gate`, `skip_minus_gamma_threshold`, W-F1, Macro-F1, and Bonferroni-adjusted intervals), and (on M3ED) exact two-sided sign-flip and sign tests across the 11 series.
 
 Gate and router results require the matching seed's OOF predictions. Use separate work directories for changes to the prompt, session split, or generator. Annotation generation resumes when the prompt fingerprint, generator path, and token limits match.
 
@@ -291,6 +292,8 @@ DATASET=m3ed    DEVICE=cuda:0 bash scripts/run_main.sh
 
 DATASET=iemocap DEVICE=cuda:0 bash scripts/run_ablations.sh
 DATASET=meld    DEVICE=cuda:0 bash scripts/run_ablations.sh
+# On M3ED, Table 1 and Appendix E also use ablations/all_records_xi, sdt_standalone, and frozen_sdt:
+DATASET=m3ed    DEVICE=cuda:0 bash scripts/run_ablations.sh
 
 DATASET=iemocap bash scripts/run_replay.sh
 DATASET=meld    bash scripts/run_replay.sh

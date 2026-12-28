@@ -10,7 +10,7 @@ Each utterance is also described by eight audio-visual statistics. For the audio
 
 The evidence bank contains every utterance of the training dialogues together with its causal context, gold label, and statistics. Validation and test labels never enter the bank. For a target utterance:
 
-1. **Text similarity** is the cosine between TF–IDF vectors of the causal contexts. The vectorizer uses lowercased unigrams and bigrams with at most 50,000 features and is fit on the training contexts.
+1. **Text similarity** is the cosine between TF–IDF vectors of the causal contexts. The vectorizer uses lowercased unigrams and bigrams (or Jieba-segmented words plus character unigrams and bigrams on Mandarin M3ED) with at most 50,000 features and is fit on the training contexts.
 2. **Audio-visual similarity** is the cosine between statistics standardized with the training means and population standard deviations (floored at 1e-6) and then L2-normalized (norm floored at 1e-6).
 3. **Combined similarity** is `s = 0.7 · s_text + 0.3 · s_mm`.
 4. Bank utterances from the target's own dialogue are excluded, and the five utterances with the highest combined similarity are retrieved. Ties keep the bank order, which follows the training dialogue order and then the utterance index.
@@ -57,7 +57,7 @@ Audio-visual statistics: {statistics}
 | Placeholder | Value |
 |---|---|
 | `{labels}` | Label inventory of the dataset in label-index order, separated by `, ` |
-| `{pairs}` | Confusable label pairs written as `a/b` and separated by `, ` (IEMOCAP: `happy/excited, angry/frustrated, neutral/sad`; MELD: `fear/surprise, anger/disgust, neutral/sadness`) |
+| `{pairs}` | Confusable label pairs written as `a/b` and separated by `, ` (IEMOCAP: `happy/excited, angry/frustrated, neutral/sad`; MELD / M3ED: `fear/surprise, anger/disgust, neutral/sadness`) |
 | `{examples}` | The five retrieved examples rendered with the example template, numbered from 1 and separated by a blank line |
 | `{statistics}` | The eight audio-visual statistics of the target utterance, written as a list |
 | `{context}` | The causal context window of the target utterance |

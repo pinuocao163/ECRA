@@ -1718,12 +1718,12 @@ class PaperStrictAlignment(unittest.TestCase):
     def test_predict_share_from_llm_accuracy_matches_table2(self):
         from ecra.consensus import predict_share_from_llm_accuracy
 
-        iem = predict_share_from_llm_accuracy([78.4, 79.9, 82.1, 86.4], 75.8, 60.3)
-        for got, exp in zip(iem["predicted_shares_pct"], [63.8, 65.8, 69.0, 75.5]):
+        iem = predict_share_from_llm_accuracy([78.4, 79.9, 82.1, 86.4], 75.8, 61.0)
+        for got, exp in zip(iem["predicted_shares_pct"], [64.4, 66.5, 69.6, 76.0]):
             self.assertAlmostEqual(got, exp, delta=0.1)
 
-        meld = predict_share_from_llm_accuracy([78.1, 79.8, 81.8, 85.6], 76.2, 58.0)
-        for got, exp in zip(meld["predicted_shares_pct"], [60.6, 63.0, 66.0, 71.9]):
+        meld = predict_share_from_llm_accuracy([78.1, 79.8, 81.8, 85.6], 76.2, 58.7)
+        for got, exp in zip(meld["predicted_shares_pct"], [61.3, 63.7, 66.6, 72.5]):
             self.assertAlmostEqual(got, exp, delta=0.1)
 
     def test_joint_degradation_sweep_and_10_draws(self):
@@ -1960,8 +1960,134 @@ class PaperStrictAlignment(unittest.TestCase):
             "in Multimodal Emotion Recognition with LLM Annotations",
             readme,
         )
-        for token in ("filter-replay", "permute-fields", "recompute-support", "filter_intervals.py"):
+        for token in ("filter-replay", "permute-fields", "recompute-support", "filter_intervals.py", "run_heldout.sh"):
             self.assertIn(token, readme)
+
+    def test_final_paper_metrics_and_shell_scripts(self):
+        import argparse
+        import tempfile
+
+        from ecra.cache import EXAMPLE_FIELDS, recompute_support_with_bank
+        from ecra.cli import command_replay, command_sweep, command_summarize_safeguards
+        from ecra.consensus import (
+            filter_replay_analysis,
+            pooled_margin_quartile_analysis,
+            replay_policies,
+            validation_check_error_bound,
+        )
+        from ecra.engine import evaluate_appraisal_hint_permutation
+
+        # 1. Appendix A exact validation check error probabilities (IEMOCAP/MELD/M3ED)
+        self.assertAlmostEqual(100 * validation_check_error_bound(4, 9.2 / 11.0)["exact_prob"], 12.8, delta=0.1)
+        self.assertAlmostEqual(100 * validation_check_error_bound(6, 11.6 / 13.0)["exact_prob"], 1.9, delta=0.1)
+        self.assertAlmostEqual(100 * validation_check_error_bound(13, 17.6 / 20.8)["exact_prob"], 0.15, delta=0.01)
+
+        # 2. Filter replay exposes repair-kept, harm-avoided, and admitted-at-risk shares by group
+        r1 = self._make_rich_rows(60, seed=91)
+        r2 = self._make_rich_rows(60, seed=92)
+        for rows in (r1, r2):
+            for i, r in enumerate(rows):
+                r["rho"] = 0.75 if i % 2 == 0 else 0.45
+                r["gamma"] = 0.90 if i % 2 == 0 else 0.70
+        fr = filter_replay_analysis([r1, r2], draws=50, seed=42)
+        for key in (
+            "avoided_harms_agree_pct",
+            "avoided_harms_disagree_pct",
+            "repairs_kept_pct",
+            "repairs_kept_agree_pct",
+            "repairs_kept_disagree_pct",
+            "admitted_at_risk_agree_pct",
+            "admitted_at_risk_disagree_pct",
+        ):
+            self.assertIn(key, fr)
+
+        # 3. Skip high margins exposes undone/kept repair and harm counts
+        pol = replay_policies(r1)
+        shm = pol["skip_high_margins"]
+        for key in ("undone_repairs", "undone_harms", "repairs_kept", "harms_kept"):
+            self.assertIn(key, shm)
+            self.assertGreaterEqual(shm[key], 0)
+
+        # 4. Pooled margin quartile analysis exposes unstandardized contrast, overlap %, and Q1-Q2 shares
+        cuts = [np.quantile([r["reference_margin"] for r in r1], [0.25, 0.50, 0.75]).tolist()] * 2
+        pmq = pooled_margin_quartile_analysis([r1, r2], cuts, draws=50, seed=42, min_cell=1)
+        self.assertIn("unstandardized_dis_minus_agree", pmq)
+        self.assertTrue(0.0 <= pmq["joint_overlap_pct"] <= 100.0)
+        self.assertIn("q1_q2_share_of_agree_net_loss_pct", pmq)
+        self.assertIn("q1_q2_share_of_disagree_net_gain_pct", pmq)
+
+        # 5. command_replay exposes Table 14 skip_minus_full_gate, Appendix D skip_minus_gamma_threshold,
+        #    and all pooled diagnostic summaries; command_sweep exposes sign_correct & wrong_sign_levels
+        cfg = small_config()
+        va1 = self._make_rich_rows(40, seed=93)
+        va2 = self._make_rich_rows(40, seed=94)
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            for sd, tr_r, va_r, te_r in ((42, r1, va1, r1), (43, r2, va2, r2)):
+                d = work / "runs" / str(sd)
+                d.mkdir(parents=True)
+                (d / "oof_predictions.jsonl").write_text("".join(json.dumps(x) + "\n" for x in tr_r), encoding="utf-8")
+                (d / "val_predictions.jsonl").write_text("".join(json.dumps(x) + "\n" for x in va_r), encoding="utf-8")
+                (d / "test_predictions.jsonl").write_text("".join(json.dumps(x) + "\n" for x in te_r), encoding="utf-8")
+            command_replay(
+                argparse.Namespace(work=directory, name="runs", base_only=False, cluster_key="vid", bootstrap_draws=50),
+                cfg,
+            )
+            agg = json.loads((work / "runs" / "replay_aggregate.json").read_text(encoding="utf-8"))
+            self.assertIn("skip_minus_full_gate", agg["paired_contrasts"])
+            self.assertIn("skip_minus_gamma_threshold", agg["paired_contrasts"])
+            for key in (
+                "random_skip_expected",
+                "midpoint_decomposition",
+                "breaking_condition_pooled",
+                "disagreement_selection_pooled",
+                "skip_high_margins_undone",
+                "policy_means",
+                "conditional_calibration_mean",
+                "matched_rate_adoption_mean",
+                "validation_check_error",
+            ):
+                self.assertIn(key, agg)
+            command_sweep(
+                argparse.Namespace(
+                    work=directory, name="runs", base_only=False, cache_file=None,
+                    cluster_key="vid", bootstrap_draws=50, noise_scales=[0.0, 1.0],
+                    corruption_rates=[0.0, 0.2], perturbation_seeds=[2026],
+                    corruption_target="non_gold", recompute_mode="logit", output=None, device="cpu",
+                ),
+                cfg,
+            )
+            sw = json.loads((work / "runs" / "crossover_sweep.json").read_text(encoding="utf-8"))
+            self.assertIn("sign_correct", sw["summary"])
+            self.assertIn("wrong_sign_levels", sw["summary"])
+
+        # 6. recompute_support_with_bank writes schema-compliant example fields only
+        lengths = {f"d{i}": 4 for i in range(4)}
+        features = synthetic_features(lengths)
+        ret = DualCueRetrieval(features, ["d1", "d2", "d3"], cfg)
+        updated = recompute_support_with_bank(
+            [dict(vid="d0", turn_id=0, valid=True, label="happy", confidence=0.9, support=[0, 0, 0, 0])],
+            ret,
+        )
+        self.assertEqual(set(updated[0]["examples"][0].keys()), set(EXAMPLE_FIELDS))
+
+        # 7. evaluate_appraisal_hint_permutation reports pooled numerator/denominator counts
+        cache = {
+            vid: dict(
+                cognitive=synthetic_batch(cfg, lengths=(n,), admitted=True, seed=int(vid[1:]))["cognitive"][0],
+                valid=torch.ones(n),
+            )
+            for vid, n in lengths.items()
+        }
+        perm = evaluate_appraisal_hint_permutation(
+            ECRA(cfg).eval(), features, list(lengths), cfg, cache, "cpu", n_permutations=3, seed=42
+        )
+        self.assertEqual(perm["total_correct_agreement_evals"], 3 * perm["agree_correct_count"])
+        self.assertIn("total_added_harms", perm)
+
+        # 8. run_heldout.sh guards empty GENERATOR_ARGS under set -u
+        heldout_sh = (ROOT / "scripts" / "run_heldout.sh").read_text(encoding="utf-8")
+        self.assertIn('${GENERATOR_ARGS[@]+"${GENERATOR_ARGS[@]}"}', heldout_sh)
 
     def test_heldout_session_summary_uses_four_policy_folds_and_five_baseline_folds(self):
         import argparse

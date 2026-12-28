@@ -44,6 +44,8 @@ from .consensus import (
     paired_multiseed_cluster_bootstrap_metric_diff,
     paired_multiseed_cluster_bootstrap_wf1_diff,
     pooled_break_even_stats,
+    pooled_breaking_condition_diagnostics,
+    pooled_disagreement_selection_diagnostics,
     pooled_margin_quartile_analysis,
     pooled_odds_and_lambda,
     pooled_session_bootstrap_wf1_diff,
@@ -512,6 +514,7 @@ def command_replay(args, config):
     default_pred_runs = []
     skip_margin_runs = []
     fallback_runs = []
+    gamma_thr_runs = []
     gate_pred_runs = {lvl: [] for lvl in ("a", "b", "b+", "c", "full")}
     router_pred_runs = {
         f"{mtype}_{fset}": []
@@ -578,7 +581,10 @@ def command_replay(args, config):
                 else 0.5
             )
             entry["validation_check_error"] = validation_check_error_bound(n_inf, theta)
-            entry["matched_rate_adoption"] = matched_rate_disagreement_adoption(val_rows, test_rows)
+            mra = matched_rate_disagreement_adoption(val_rows, test_rows, return_predictions=True)
+            gamma_thr_runs.append(mra["gamma_threshold"].pop("predictions"))
+            mra["p_llm_threshold"].pop("predictions", None)
+            entry["matched_rate_adoption"] = mra
         if gate_train_rows is not None:
             gates_out = {}
             for lvl in ("a", "b", "b+", "c", "full"):
@@ -719,6 +725,22 @@ def command_replay(args, config):
             n_draws=args.bootstrap_draws,
             seed=boot_seed,
         )
+    if len(gate_pred_runs["full"]) == len(skip_runs):
+        paired_contrasts["skip_minus_full_gate"] = paired_multiseed_cluster_bootstrap_wf1_diff(
+            skip_runs,
+            gate_pred_runs["full"],
+            cluster_key=effective_cluster,
+            n_draws=args.bootstrap_draws,
+            seed=boot_seed,
+        )
+    if len(gamma_thr_runs) == len(skip_runs):
+        paired_contrasts["skip_minus_gamma_threshold"] = paired_multiseed_cluster_bootstrap_wf1_diff(
+            skip_runs,
+            gamma_thr_runs,
+            cluster_key=effective_cluster,
+            n_draws=args.bootstrap_draws,
+            seed=boot_seed,
+        )
     if len(router_pred_runs["mlp_full"]) == len(skip_runs):
         paired_contrasts["skip_minus_mlp_router_full"] = paired_multiseed_cluster_bootstrap_wf1_diff(
             skip_runs,
@@ -759,6 +781,91 @@ def command_replay(args, config):
         )
 
     pooled_test = pooled_odds_and_lambda(test_runs_all, admitted_only=True)
+    adm_total = pooled_test["all"]["total_count"]
+    agree_frac_pooled = (
+        float(pooled_test["agree"]["total_count"] / adm_total) if adm_total > 0 else 0.0
+    )
+
+    def _mean_policy_field(group_key, sub_key, field):
+        vals = [
+            r[group_key][sub_key][field]
+            for r in reports
+            if group_key in r and sub_key in r[group_key] and r[group_key][sub_key].get(field) is not None
+        ]
+        return float(np.mean(vals)) if vals else None
+
+    policy_means = {}
+    for pname in (
+        "reference_only",
+        "direct_llm",
+        "logit_interpolation",
+        "default_ecra",
+        "skip_high_margins",
+        "skip_agreements",
+        "third_class_fallback",
+    ):
+        wf1_m = _mean_policy_field("policies", pname, "weighted_f1")
+        if wf1_m is not None:
+            entry_pm = dict(
+                weighted_f1=wf1_m,
+                macro_f1=_mean_policy_field("policies", pname, "macro_f1"),
+            )
+            cov_m = _mean_policy_field("policies", pname, "coverage")
+            if cov_m is not None:
+                entry_pm["coverage"] = cov_m
+            policy_means[pname] = entry_pm
+    if all("learned_gates" in r for r in reports):
+        policy_means["learned_gates"] = {
+            lvl: dict(
+                weighted_f1=_mean_policy_field("learned_gates", lvl, "weighted_f1"),
+                macro_f1=_mean_policy_field("learned_gates", lvl, "macro_f1"),
+                coverage=_mean_policy_field("learned_gates", lvl, "coverage"),
+            )
+            for lvl in ("a", "b", "b+", "c", "full")
+        }
+    if all("two_label_routers" in r for r in reports):
+        policy_means["two_label_routers"] = {
+            f"{mtype}_{fset}": dict(
+                weighted_f1=_mean_policy_field("two_label_routers", f"{mtype}_{fset}", "weighted_f1"),
+                macro_f1=_mean_policy_field("two_label_routers", f"{mtype}_{fset}", "macro_f1"),
+                retention_pct=_mean_policy_field("two_label_routers", f"{mtype}_{fset}", "retention_pct"),
+            )
+            for mtype in ("linear", "mlp")
+            for fset in ("3scalar", "full")
+        }
+
+    cal_valid = [r["conditional_calibration"] for r in reports if r.get("conditional_calibration")]
+    cond_cal_mean = None
+    if cal_valid:
+        recal_summary = {}
+        for mname in ("raw_gamma", "gamma_only", "gamma_plus_agree", "full"):
+            b_dis = [
+                c["recalibration_5fold"][mname]["brier_disagree"]
+                for c in cal_valid
+                if mname in c.get("recalibration_5fold", {})
+                and c["recalibration_5fold"][mname].get("brier_disagree") is not None
+            ]
+            b_agr = [
+                c["recalibration_5fold"][mname]["brier_agree"]
+                for c in cal_valid
+                if mname in c.get("recalibration_5fold", {})
+                and c["recalibration_5fold"][mname].get("brier_agree") is not None
+            ]
+            if b_dis or b_agr:
+                recal_summary[mname] = dict(
+                    brier_agree=float(np.mean(b_agr)) if b_agr else None,
+                    brier_disagree=float(np.mean(b_dis)) if b_dis else None,
+                )
+        acc_gaps = [
+            r["consensus_breaking"]["calibration_agree"]["llm_acc"]
+            - r["consensus_breaking"]["calibration_disagree"]["llm_acc"]
+            for r in reports
+        ]
+        cond_cal_mean = dict(
+            llm_accuracy_agree_minus_disagree_pp=float(np.mean(acc_gaps)),
+            recalibration_5fold=recal_summary,
+        )
+
     agg = dict(
         n_seeds=len(reports),
         seeds=[r["seed"] for r in reports],
@@ -772,7 +879,24 @@ def command_replay(args, config):
         if (tot_h_ag + tot_h_dis) > 0
         else 0.0,
         pooled_test_odds_and_lambda=pooled_test,
+        random_skip_expected=dict(
+            expected_harms_avoided_pct=100.0 * agree_frac_pooled,
+            expected_repairs_kept_pct=100.0 * (1.0 - agree_frac_pooled),
+        ),
+        midpoint_decomposition=midpoint_decomposition(
+            pooled_test["agree"], pooled_test["disagree"]
+        ),
+        breaking_condition_pooled=pooled_breaking_condition_diagnostics(test_runs_all),
+        disagreement_selection_pooled=pooled_disagreement_selection_diagnostics(test_runs_all),
         fusion_output_outcomes=fusion_output_outcomes(test_runs_all),
+        skip_high_margins_undone=dict(
+            undone_repairs_per_run=_mean_policy_field("policies", "skip_high_margins", "undone_repairs"),
+            undone_harms_per_run=_mean_policy_field("policies", "skip_high_margins", "undone_harms"),
+            repairs_kept_per_run=_mean_policy_field("policies", "skip_high_margins", "repairs_kept"),
+            harms_kept_per_run=_mean_policy_field("policies", "skip_high_margins", "harms_kept"),
+        ),
+        policy_means=policy_means,
+        conditional_calibration_mean=cond_cal_mean,
         label_conflict_oracle=label_conflict_oracle(
             pooled_test["agree"]["repairs"], pooled_test["agree"]["harms"], pooled_test["disagree"]["harms"]
         ),
@@ -787,6 +911,15 @@ def command_replay(args, config):
             seed=boot_seed,
         ),
     )
+    if all("matched_rate_adoption" in r for r in reports):
+        agg["matched_rate_adoption_mean"] = {
+            rule: dict(
+                adopt_rate_pct=_mean_policy_field("matched_rate_adoption", rule, "adopt_rate_pct"),
+                precision_pct=_mean_policy_field("matched_rate_adoption", rule, "precision_pct"),
+                weighted_f1=_mean_policy_field("matched_rate_adoption", rule, "weighted_f1"),
+            )
+            for rule in ("ecra_dis", "gamma_threshold", "p_llm_threshold")
+        }
     if len(val_runs_all) == len(reports) and val_runs_all:
         pooled_val_ag = pooled_break_even_stats(val_runs_all, group="agree", admitted_only=True)
         mean_test_total = float(np.mean([len(rs) for rs in test_runs_all]))
@@ -794,6 +927,16 @@ def command_replay(args, config):
         agg["val_seeds_harm_gt_repair"] = pooled_val_ag["seeds_harm_gt_repair"]
         agg["pooled_val_forecast"] = forecast_skip_accuracy(
             pooled_val_ag, pooled_test["agree"]["count"], mean_test_total
+        )
+        n_val_inf = int(round(pooled_val_ag["repairs"] + pooled_val_ag["harms"]))
+        tot_test_inf = pooled_test["agree"]["total_repairs"] + pooled_test["agree"]["total_harms"]
+        theta_test = (
+            float(pooled_test["agree"]["total_harms"] / tot_test_inf) if tot_test_inf > 0 else 0.5
+        )
+        agg["validation_check_error"] = dict(
+            n_informative_per_run=n_val_inf,
+            theta_test=theta_test,
+            **validation_check_error_bound(n_val_inf, theta_test),
         )
         agg["validation_breakeven_ci"] = validation_breakeven_ci(
             val_runs_all,
@@ -928,6 +1071,13 @@ def command_permute_fields(args, config):
         del model
         torch.cuda.empty_cache()
 
+    pooled_added_harms = int(sum(r["total_added_harms"] for r in per_seed))
+    pooled_correct_evals = int(sum(r["total_correct_agreement_evals"] for r in per_seed))
+    pooled_delta = (
+        float(100.0 * pooled_added_harms / pooled_correct_evals)
+        if pooled_correct_evals > 0
+        else 0.0
+    )
     summary = dict(
         n_seeds=len(per_seed),
         n_permutations=args.permutations,
@@ -939,6 +1089,9 @@ def command_permute_fields(args, config):
         delta_harms_per_100_correct_agreements=float(
             np.mean([r["delta_harms_per_100_correct_agreements"] for r in per_seed])
         ),
+        pooled_added_harms=pooled_added_harms,
+        pooled_correct_agreement_evals=pooled_correct_evals,
+        pooled_delta_harms_per_100_correct_agreements=pooled_delta,
         per_seed=per_seed,
     )
     out_path = (
@@ -1146,6 +1299,13 @@ def command_sweep(args, config):
         abs(e["val_pred_delta_acc"] - e["obs_delta_acc"])
         for e in agg_levels if e["val_pred_delta_acc"] is not None
     ]
+    wrong_sign_levels = [
+        e["level"]
+        for e in agg_levels
+        if e["val_pred_delta_acc"] is not None
+        and (e["val_pred_delta_acc"] >= 0) != (e["obs_delta_acc"] >= 0)
+    ]
+    sign_correct = len(forecast_errors) - len(wrong_sign_levels)
     mae = float(np.mean(forecast_errors)) if forecast_errors else None
     payload = dict(
         per_seed=reports,
@@ -1161,6 +1321,9 @@ def command_sweep(args, config):
             p_cross_pct=p_cross,
             mae_pp=mae,
             val_mae_pp=mae,
+            sign_correct=sign_correct,
+            val_sign_correct=sign_correct,
+            wrong_sign_levels=wrong_sign_levels,
             levels=agg_levels,
         ),
     )
@@ -1241,6 +1404,15 @@ def command_summarize_safeguards(args, config):
             repairs_per_run=stats["all"]["repairs"],
             agree=agree,
             disagree=disagree,
+        )
+    unf = summary["unfiltered"]
+    for name, entry in summary.items():
+        if name == "unfiltered":
+            continue
+        entry["harm_reduction_vs_unfiltered_pct"] = dict(
+            all=float(100.0 * (1.0 - entry["harms_per_run"] / unf["harms_per_run"])) if unf["harms_per_run"] > 0 else 0.0,
+            agree=float(100.0 * (1.0 - entry["agree"]["harms"] / unf["agree"]["harms"])) if unf["agree"]["harms"] > 0 else 0.0,
+            disagree=float(100.0 * (1.0 - entry["disagree"]["harms"] / unf["disagree"]["harms"])) if unf["disagree"]["harms"] > 0 else 0.0,
         )
     decomposition = compare_variant_log_odds(matched["unfiltered"], matched["ecra"])
     report = dict(seeds=seeds, separately_trained=summary, unfiltered_to_ecra_log_odds={
@@ -1392,7 +1564,7 @@ def command_asr_replay(args, config):
     provenance = work / "generation.json"
     if provenance.exists():
         clean_generator = json.loads(provenance.read_text(encoding="utf-8"))["generator"]
-        if generator is not None and Path(generator).resolve() != Path(clean_generator):
+        if generator is not None and Path(generator).resolve() != Path(clean_generator).resolve():
             raise ValueError("ASR replay must use the generator of the clean run")
         generator = clean_generator
     destination = directory / "asr"
@@ -1411,7 +1583,7 @@ def command_asr_replay(args, config):
         state = first_state if path == runs[0] else torch.load(path / "best.pt", map_location="cpu", weights_only=False)
         if state["base_only"] or state["config"].get("skip_agreements"):
             raise ValueError("ASR replay requires a clean fusion checkpoint with agreement updates enabled")
-        run_cfg = state["config"]
+        run_cfg = dict(state["config"], **{key: config[key] for key in LOCAL_PATHS})
         model = ECRA(run_cfg).to(args.device)
         model.load_state_dict(state["state"])
         seed_dir = destination / path.name
@@ -1559,7 +1731,7 @@ def main():
     parser.add_argument(
         "--recompute-mode",
         default="logit",
-        choices=["auto", "checkpoint", "logit"],
+        choices=["logit", "checkpoint"],
         help="use fixed clean proposals and steps by default; checkpoint reruns the fusion layer",
     )
     parser.add_argument("--filter-score-key")

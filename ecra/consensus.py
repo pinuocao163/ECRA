@@ -555,6 +555,12 @@ def filter_replay_analysis(
     risk_all = float(all_tot[nd_col] + all_tot[na_col])
     risk_blk = float(blk_tot[nd_col] + blk_tot[na_col])
     risk_adm = float(adm_tot[nd_col] + adm_tot[na_col])
+    b_all_ag = float(repairs_acc["all"]["B_agree"])
+    b_all_dis = float(repairs_acc["all"]["B_disagree"])
+    b_all_tot = b_all_ag + b_all_dis
+    b_adm_ag = float(repairs_acc["admitted"]["B_agree"])
+    b_adm_dis = float(repairs_acc["admitted"]["B_disagree"])
+    b_adm_tot = b_adm_ag + b_adm_dis
 
     sel_share_pct = (
         float(100.0 * points["log_odds_selection"] / points["log_odds_total"])
@@ -567,8 +573,15 @@ def filter_replay_analysis(
         clusters=int(len(clusters)),
         draws=int(draws),
         avoided_harms_pct=float(100.0 * harms_blk / harms_all) if harms_all > 0 else 0.0,
+        avoided_harms_agree_pct=float(100.0 * blk_tot[ha_col] / all_tot[ha_col]) if all_tot[ha_col] > 0 else 0.0,
+        avoided_harms_disagree_pct=float(100.0 * blk_tot[hd_col] / all_tot[hd_col]) if all_tot[hd_col] > 0 else 0.0,
+        repairs_kept_pct=float(100.0 * b_adm_tot / b_all_tot) if b_all_tot > 0 else 0.0,
+        repairs_kept_agree_pct=float(100.0 * b_adm_ag / b_all_ag) if b_all_ag > 0 else 0.0,
+        repairs_kept_disagree_pct=float(100.0 * b_adm_dis / b_all_dis) if b_all_dis > 0 else 0.0,
         blocked_turns_at_risk_pct=float(100.0 * risk_blk / risk_all) if risk_all > 0 else 0.0,
         admitted_coverage_pct=float(100.0 * risk_adm / risk_all) if risk_all > 0 else 0.0,
+        admitted_at_risk_agree_pct=float(100.0 * adm_tot[na_col] / all_tot[na_col]) if all_tot[na_col] > 0 else 0.0,
+        admitted_at_risk_disagree_pct=float(100.0 * adm_tot[nd_col] / all_tot[nd_col]) if all_tot[nd_col] > 0 else 0.0,
         expected_q_admitted=float(_expected_rate(adm_tot, all_tot)),
         expected_q_blocked=float(_expected_rate(blk_tot, all_tot)),
         per_run=dict(
@@ -808,8 +821,10 @@ def alternative_filters_replay(
     if has_sc:
         out["self_consistency"] = _eval_filter("self_consistency")
     if has_const_step:
+        steps_mean = [run["steps"]["mean"] for run in parsed]
         out["ecra_constant_step"] = _eval_filter("ecra", step="mean")
-        out["ecra_constant_step"]["step_per_checkpoint"] = [run["steps"]["mean"] for run in parsed]
+        out["ecra_constant_step"]["step_per_checkpoint"] = steps_mean
+        out["ecra_constant_step"]["mean_step"] = float(np.mean(steps_mean))
         for step in ("0.25", "0.50", "0.75"):
             out[f"ecra_step_{step}"] = dict(step=float(step), **_eval_filter("ecra", step=step))
     return out
@@ -1254,6 +1269,28 @@ def breaking_condition_diagnostics(rows, eps=1e-4):
     )
 
 
+def pooled_breaking_condition_diagnostics(runs, eps=1e-4):
+    """Pool Proposition 3 lead-loss and post-scaling flip counts across matched seeds."""
+    per_seed = [breaking_condition_diagnostics(rows, eps=eps) for rows in runs]
+    per_seed = [d for d in per_seed if d is not None]
+    if not per_seed:
+        return None
+    n = sum(d["correct_agreements"] for d in per_seed)
+    rel_lost = sum(d["proposal_lost_strict_lead"] for d in per_seed)
+    flipped = sum(d["flipped_after_scaling"] for d in per_seed)
+    both_flipped = sum(d["both_endpoints_strict_flipped"] for d in per_seed)
+    return dict(
+        n_seeds=len(per_seed),
+        total_correct_agreements=int(n),
+        total_proposal_lost_strict_lead=int(rel_lost),
+        proposal_lost_strict_lead_pct=float(100.0 * rel_lost / max(n, 1)),
+        total_flipped_after_scaling=int(flipped),
+        flipped_after_scaling_pct=float(100.0 * flipped / max(n, 1)),
+        both_endpoints_strict_flipped=int(both_flipped),
+        consensus_preserving_matches_skip=all(d["consensus_preserving_matches_skip"] for d in per_seed),
+    )
+
+
 def forecast_skip_accuracy(val_agree_stats, test_agree_count, test_total_count, test_agree_acc=None):
     p = (
         float(test_agree_acc)
@@ -1367,6 +1404,23 @@ def disagreement_selection_diagnostics(rows):
         repairs_adopting_llm_pct=float(100.0 * n_adopts / n_repairs) if n_repairs > 0 else 0.0,
         two_label_oracle_gain_acc=oracle_acc - ref_acc,
         ecra_dis_gain_acc=skip_acc - ref_acc,
+    )
+
+
+def pooled_disagreement_selection_diagnostics(runs):
+    """Pool disagreement repair adoption counts and average oracle accuracy gains across seeds."""
+    per_seed = [disagreement_selection_diagnostics(rows) for rows in runs if rows]
+    if not per_seed:
+        return None
+    tot_rep = sum(d["disagreement_repairs"] for d in per_seed)
+    tot_adopt = sum(d["repairs_adopting_llm"] for d in per_seed)
+    return dict(
+        n_seeds=len(per_seed),
+        total_disagreement_repairs=int(tot_rep),
+        total_repairs_adopting_llm=int(tot_adopt),
+        repairs_adopting_llm_pct=float(100.0 * tot_adopt / tot_rep) if tot_rep > 0 else 0.0,
+        two_label_oracle_gain_acc=float(np.mean([d["two_label_oracle_gain_acc"] for d in per_seed])),
+        ecra_dis_gain_acc=float(np.mean([d["ecra_dis_gain_acc"] for d in per_seed])),
     )
 
 
@@ -1517,7 +1571,25 @@ def pooled_margin_quartile_analysis(runs, cutpoints, cluster_key="vid", draws=10
     joint_by_quartile = standardize(joint_counts, joint_rates, joint_cells, axis=-1)
     overall_joint = standardize(joint_counts, joint_rates, joint_cells, axis=(-1, -2))
     overall_margin = standardize(counts, rates, True, axis=-1)
+    unstd_counts = counts.sum(axis=1)
+    unstd_nets = nets.sum(axis=1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        unstd_rates = 100.0 * unstd_nets / unstd_counts
+        unstd_gap = unstd_rates[:, 1] - unstd_rates[:, 0]
     voa = np.maximum(nets, 0).sum(axis=-1) - np.maximum(nets.sum(axis=-1), 0)
+
+    total_adm_point = float(joint_counts[0].sum())
+    joint_overlap_pct = (
+        float(100.0 * joint_counts[0][joint_cells].sum() / total_adm_point)
+        if total_adm_point > 0
+        else 0.0
+    )
+    ag_net_all = float(nets[0, :, 0].sum())
+    ag_net_q12 = float(nets[0, :2, 0].sum())
+    dis_net_all = float(nets[0, :, 1].sum())
+    dis_net_q12 = float(nets[0, :2, 1].sum())
+    q12_ag_loss_share = float(100.0 * (-ag_net_q12) / (-ag_net_all)) if ag_net_all < 0 else None
+    q12_dis_gain_share = float(100.0 * dis_net_q12 / dis_net_all) if dis_net_all > 0 else None
 
     def estimate(samples):
         boot = samples[1:][np.isfinite(samples[1:])]
@@ -1530,6 +1602,10 @@ def pooled_margin_quartile_analysis(runs, cutpoints, cluster_key="vid", draws=10
         cutpoints=cutpoints,
         quartiles=[dict(
             quartile=f"Q{i + 1}",
+            agree_count_per_run=float(counts[0, i, 0] / len(runs)),
+            disagree_count_per_run=float(counts[0, i, 1] / len(runs)),
+            agree_net_per_run=float(nets[0, i, 0] / len(runs)),
+            disagree_net_per_run=float(nets[0, i, 1] / len(runs)),
             agree_net_per_100=estimate(rates[:, i, 0]),
             disagree_net_per_100=estimate(rates[:, i, 1]),
             dis_minus_agree_net_per_100=estimate(rates[:, i, 1] - rates[:, i, 0]),
@@ -1537,8 +1613,12 @@ def pooled_margin_quartile_analysis(runs, cutpoints, cluster_key="vid", draws=10
             combined_net_per_run=estimate(nets[:, i, :].sum(axis=-1) / len(runs)),
             voa_per_run=estimate(voa[:, i] / len(runs)),
         ) for i in range(4)],
+        unstandardized_dis_minus_agree=estimate(unstd_gap),
         standardized_margin=estimate(overall_margin),
         standardized_joint=estimate(overall_joint),
+        joint_overlap_pct=joint_overlap_pct,
+        q1_q2_share_of_agree_net_loss_pct=q12_ag_loss_share,
+        q1_q2_share_of_disagree_net_gain_pct=q12_dis_gain_share,
         voa_per_run=estimate(voa.sum(axis=-1) / len(runs)),
     )
 
@@ -1603,11 +1683,18 @@ def replay_policies(rows, val_rows=None, kappa_grid=None, kappa=None, eps=1e-4, 
 
     k_keep = int(disagree.sum())
     skip_margin_preds = base.copy()
+    chosen_margin_mask = np.zeros(len(rows), dtype=bool)
     if k_keep > 0 and admitted.any():
         adm_idx = np.flatnonzero(admitted)
         order = adm_idx[np.argsort(margin[adm_idx], kind="stable")]
         chosen = order[: min(k_keep, len(order))]
         skip_margin_preds[chosen] = final[chosen]
+        chosen_margin_mask[chosen] = True
+    skipped_margin_mask = admitted & ~chosen_margin_mask
+    margin_undone_repairs = int(np.sum(skipped_margin_mask & (base != labels) & (final == labels)))
+    margin_undone_harms = int(np.sum(skipped_margin_mask & (base == labels) & (final != labels)))
+    margin_repairs_kept = int(np.sum(chosen_margin_mask & (base != labels) & (final == labels)))
+    margin_harms_kept = int(np.sum(chosen_margin_mask & (base == labels) & (final != labels)))
 
     results = dict(
         reference_only=dict(
@@ -1630,6 +1717,10 @@ def replay_policies(rows, val_rows=None, kappa_grid=None, kappa=None, eps=1e-4, 
             weighted_f1=_wf1(labels, skip_margin_preds),
             macro_f1=_mf1(labels, skip_margin_preds),
             accuracy=float(100.0 * accuracy_score(labels, skip_margin_preds)),
+            undone_repairs=margin_undone_repairs,
+            undone_harms=margin_undone_harms,
+            repairs_kept=margin_repairs_kept,
+            harms_kept=margin_harms_kept,
         ),
         skip_agreements=dict(
             weighted_f1=_wf1(labels, skip_preds),
@@ -2215,7 +2306,7 @@ def fit_and_eval_two_label_router(
     return res
 
 
-def matched_rate_disagreement_adoption(val_rows, test_rows):
+def matched_rate_disagreement_adoption(val_rows, test_rows, return_predictions=False):
     y_te = np.asarray([r["label"] for r in test_rows], dtype=np.int64)
     b_te = np.asarray([r["reference_prediction"] for r in test_rows], dtype=np.int64)
     f_te = np.asarray([r["prediction"] for r in test_rows], dtype=np.int64)
@@ -2257,7 +2348,7 @@ def matched_rate_disagreement_adoption(val_rows, test_rows):
         preds = np.where(adopt, l_te, b_te)
         st = break_even_stats(y_te, b_te, preds, dis_te)
         prec = float(100.0 * (l_te[adopt] == y_te[adopt]).mean()) if adopt.any() else 0.0
-        return dict(
+        entry = dict(
             threshold=thr,
             adopt_rate_pct=float(100.0 * adopt.sum() / max(dis_te.sum(), 1)),
             precision_pct=prec,
@@ -2265,6 +2356,9 @@ def matched_rate_disagreement_adoption(val_rows, test_rows):
             repairs=st["repairs"],
             harms=st["harms"],
         )
+        if return_predictions:
+            entry["predictions"] = preds.tolist()
+        return entry
 
     ecra_prec = float(100.0 * (l_te[ecra_adopt] == y_te[ecra_adopt]).mean()) if ecra_adopt.any() else 0.0
     return dict(

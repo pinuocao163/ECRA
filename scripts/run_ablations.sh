@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
@@ -14,9 +15,13 @@ run() {
 run sdt_standalone --base-only
 run base_no_cache --base-only --set 'backbone="base"'
 run base_ecra --set 'backbone="base"'
+run base_shuffled_cache --set 'backbone="base"' --set shuffle_cache=true
+run base_without_support --set 'backbone="base"' --set use_support=false
+run base_without_confidence --set 'backbone="base"' --set use_confidence=false
 run pcgnet_standalone --base-only --set 'backbone="pcgnet"'
 run pcgnet_ecra --set 'backbone="pcgnet"'
 run frozen_sdt --set freeze_backbone=true --set "backbone_checkpoint=\"${WORK}/ablations/sdt_standalone\""
+run frozen_sdt_logit_fusion --set freeze_backbone=true --set 'fusion_mode="logit_fusion"' --set "backbone_checkpoint=\"${WORK}/ablations/sdt_standalone\""
 run frozen_sdt_e2e_gate --set freeze_backbone=true --set 'fusion_mode="e2e_gate"' --set "backbone_checkpoint=\"${WORK}/ablations/sdt_standalone\""
 run ecra_dis --set skip_agreements=true
 run consensus_preserving --set consensus_preserving=true

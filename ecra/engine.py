@@ -437,6 +437,13 @@ def evaluate_appraisal_hint_permutation(
     base_rows = collect_predictions(model, make_loader(features, vids, config, cache), device)
     base_cb = consensus_breaking_breakdown(base_rows)
     base_q_agree = float(base_cb["agree"]["harm_rate"])
+    agree_correct_count = sum(
+        1
+        for row in base_rows
+        if row.get("admitted", False)
+        and int(row["reference_prediction"]) == int(row.get("llm_label", -1))
+        and int(row["reference_prediction"]) == int(row["label"])
+    )
 
     c = model.classes
     groups = {}
@@ -474,13 +481,19 @@ def evaluate_appraisal_hint_permutation(
         perm_harms.append(int(perm_cb["agree"]["harms"]))
 
     mean_perm_q = float(np.mean(perm_q_agrees)) if perm_q_agrees else base_q_agree
+    base_agree_harms = int(base_cb["agree"]["harms"])
+    total_added_harms = int(sum(h - base_agree_harms for h in perm_harms))
+    total_correct_evals = int(len(perm_harms) * agree_correct_count)
     return dict(
         n_permutations=int(n_permutations),
+        agree_correct_count=int(agree_correct_count),
+        total_added_harms=total_added_harms,
+        total_correct_agreement_evals=total_correct_evals,
         base_agree_harm_rate_pct=base_q_agree,
         permuted_agree_harm_rate_pct=mean_perm_q,
         delta_harms_per_100_correct_agreements=mean_perm_q - base_q_agree,
-        base_agree_harms=int(base_cb["agree"]["harms"]),
-        permuted_agree_harms_mean=float(np.mean(perm_harms)) if perm_harms else float(base_cb["agree"]["harms"]),
+        base_agree_harms=base_agree_harms,
+        permuted_agree_harms_mean=float(np.mean(perm_harms)) if perm_harms else float(base_agree_harms),
         per_permutation_harm_rates=perm_q_agrees,
     )
 
