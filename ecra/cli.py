@@ -46,6 +46,7 @@ from .consensus import (
     pooled_break_even_stats,
     pooled_margin_quartile_analysis,
     pooled_odds_and_lambda,
+    pooled_session_bootstrap_wf1_diff,
     recognizer_degradation_sweep,
     replay_policies,
     series_exact_tests,
@@ -59,6 +60,7 @@ from .data import (
     prepare_m3ed_visual, replace_test_transcripts,
 )
 from .engine import (
+    classification_metrics,
     evaluate,
     evaluate_appraisal_hint_permutation,
     evaluate_checkpoint_degradation_sweep,
@@ -1288,6 +1290,85 @@ def command_compare_baselines(args, config):
     print(f"wrote comparisons against {len(comparisons)} baselines to {output}")
 
 
+def command_summarize_heldout(args, config):
+    """IEMOCAP held-out sessions and matched-coverage controls (Figure 5a)."""
+    if config["dataset"] != "IEMOCAP":
+        raise ValueError("summarize-heldout requires the IEMOCAP config")
+    work = Path(args.work)
+    seeds = sorted(args.seeds or config["seeds"])
+    sessions = [f"Ses{i:02d}" for i in range(1, 6)]
+    session_rows, skip_rows, margin_rows, default_predictions = [], [], [], []
+    baseline_predictions = []
+    scores_by_session = {}
+    for session in sessions:
+        fold = work / session
+        runs = read_named_prediction_runs(
+            [f"ecra={fold / 'runs'}", f"sdt={fold / 'base_runs'}"], "held-out session"
+        )
+        fold_rows, fold_skip, fold_margin, fold_predictions, fold_baseline = [], [], [], [], []
+        ecra_scores, sdt_scores = [], []
+        gold = None
+        for seed in seeds:
+            if any(seed not in variant for variant in runs.values()):
+                raise ValueError(f"Missing ECRA or standalone SDT predictions for {session}, seed {seed}")
+            ecra = index_prediction_turns(runs["ecra"][seed])
+            baseline = index_prediction_turns(runs["sdt"][seed])
+            current_gold = {key: row["label"] for key, row in ecra.items()}
+            if not all(vid.startswith(session) for vid, _ in ecra):
+                raise ValueError(f"Predictions for {session} include another session")
+            if current_gold != {key: row["label"] for key, row in baseline.items()}:
+                raise ValueError(f"ECRA and SDT must cover the same labeled turns for {session}, seed {seed}")
+            if gold is not None and current_gold != gold:
+                raise ValueError(f"All seeds must cover the same labeled turns for {session}")
+            gold = current_gold
+            rows = list(ecra.values())
+            if any("admitted" not in row or "llm_label" not in row or "reference_margin" not in row for row in rows):
+                raise ValueError(f"{session} needs original ECRA fusion predictions for the policy replays")
+            policy = replay_policies(rows, return_predictions=True)
+            fold_rows.append(rows)
+            fold_predictions.append([row["prediction"] for row in rows])
+            fold_baseline.append([baseline[key]["prediction"] for key in ecra])
+            ecra_scores.append(policy["default_ecra"]["weighted_f1"])
+            labels = [row["label"] for row in rows]
+            sdt_scores.append(classification_metrics(
+                labels, fold_baseline[-1], len(LABELS["IEMOCAP"])
+            )["weighted_f1"])
+            fold_skip.append([dict(row, prediction=pred) for row, pred in
+                              zip(rows, policy["skip_agreements"]["predictions"])])
+            fold_margin.append([dict(row, prediction=pred) for row, pred in
+                                zip(rows, policy["skip_high_margins"]["predictions"])])
+        session_rows.append(fold_rows)
+        skip_rows.append(fold_skip)
+        margin_rows.append(fold_margin)
+        default_predictions.append(fold_predictions)
+        baseline_predictions.append(fold_baseline)
+        scores_by_session[session] = dict(
+            ecra=float(np.mean(ecra_scores)), standalone_sdt=float(np.mean(sdt_scores))
+        )
+
+    options = dict(n_draws=args.bootstrap_draws, seed=seeds[0])
+    summary = dict(
+        seeds=seeds, sessions=sessions, wf1_by_session=scores_by_session,
+        mean_wf1={
+            key: float(np.mean([scores[key] for scores in scores_by_session.values()]))
+            for key in ("ecra", "standalone_sdt")
+        },
+        ecra_minus_standalone_sdt=pooled_session_bootstrap_wf1_diff(
+            session_rows, baseline_predictions, **options
+        ),
+        skip_agreements_minus_ecra=pooled_session_bootstrap_wf1_diff(
+            skip_rows[:4], default_predictions[:4], **options
+        ),
+        skip_high_margins_minus_ecra=pooled_session_bootstrap_wf1_diff(
+            margin_rows[:4], default_predictions[:4], **options
+        ),
+    )
+    output = Path(args.output) if args.output else work / "heldout_sessions.json"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(f"wrote held-out session summary to {output}")
+
+
 def command_asr_replay(args, config):
     if not args.asr_features or config["dataset"] not in ("IEMOCAP", "MELD"):
         raise ValueError("asr-replay requires --asr-features and an IEMOCAP or MELD config")
@@ -1420,6 +1501,7 @@ COMMANDS = {
     "compare-llms": command_compare_llms,
     "summarize-safeguards": command_summarize_safeguards,
     "compare-baselines": command_compare_baselines,
+    "summarize-heldout": command_summarize_heldout,
     "asr-replay": command_asr_replay,
     "eval-external": command_eval_external,
 }

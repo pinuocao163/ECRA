@@ -1829,6 +1829,14 @@ class PaperStrictAlignment(unittest.TestCase):
 
         st = series_exact_tests(skip_runs, def_preds, cluster_key="series")
         self.assertEqual(st["n_series"], 5)
+        self.assertEqual(st["series_by_size"], sorted(
+            st["series_turn_counts"], key=lambda sid: (st["series_turn_counts"][sid], sid)
+        ))
+        self.assertAlmostEqual(
+            sum(st["per_series_predictions_changed_per_run"].values()),
+            sum(row["prediction"] != pred for rows, preds in zip(skip_runs, def_preds)
+                for row, pred in zip(rows, preds)) / len(skip_runs),
+        )
         self.assertTrue(0.0 <= st["sign_flip_pvalue"] <= 1.0)
         self.assertTrue(0.0 <= st["sign_test_pvalue"] <= 1.0)
         self.assertIsNotNone(st["leave_one_out_min"])
@@ -1954,6 +1962,39 @@ class PaperStrictAlignment(unittest.TestCase):
         )
         for token in ("filter-replay", "permute-fields", "recompute-support", "filter_intervals.py"):
             self.assertIn(token, readme)
+
+    def test_heldout_session_summary_uses_four_policy_folds_and_five_baseline_folds(self):
+        import argparse
+        import tempfile
+
+        from ecra.cache import write_jsonl
+        from ecra.cli import command_summarize_heldout
+
+        with tempfile.TemporaryDirectory() as root:
+            work = Path(root)
+            for session in (f"Ses{i:02d}" for i in range(1, 6)):
+                rows = [
+                    dict(vid=f"{session}F_demo", turn_id=i, label=0,
+                         prediction=pred, reference_prediction=0, llm_label=llm,
+                         reference_margin=margin, admitted=True)
+                    for i, (pred, llm, margin) in enumerate(((1, 0, 0.1), (0, 1, 0.2)))
+                ]
+                for run, records in (("runs", rows), ("base_runs", list(reversed(rows)))):
+                    path = work / session / run / "42" / "test_predictions.jsonl"
+                    path.parent.mkdir(parents=True)
+                    write_jsonl(path, records)
+            args = argparse.Namespace(work=root, seeds=[42], bootstrap_draws=8, output=None)
+            command_summarize_heldout(args, small_config())
+            report = json.loads((work / "heldout_sessions.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["ecra_minus_standalone_sdt"]["n_sessions"], 5)
+            self.assertEqual(report["ecra_minus_standalone_sdt"]["mean"], 0.0)
+            self.assertEqual(report["skip_agreements_minus_ecra"]["n_sessions"], 4)
+            self.assertGreater(report["skip_agreements_minus_ecra"]["mean"], 0.0)
+            self.assertEqual(report["skip_high_margins_minus_ecra"]["mean"], 0.0)
+            wrong_fold = work / "Ses01/base_runs/42/test_predictions.jsonl"
+            write_jsonl(wrong_fold, rows)
+            with self.assertRaisesRegex(ValueError, "same labeled turns"):
+                command_summarize_heldout(args, small_config())
 
     def test_safeguard_summary_separates_retrained_variants_and_matches_labels(self):
         import argparse

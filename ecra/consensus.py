@@ -3106,19 +3106,34 @@ def series_exact_tests(runs_a, runs_b_preds, cluster_key="series"):
     """Per-series W-F1 diffs, leave-one-series-out range, and exact sign / sign-flip tests."""
     if not runs_a or len(runs_a) != len(runs_b_preds):
         raise ValueError("runs_a and runs_b_preds must be non-empty and match in length")
-    eff_key = cluster_key if cluster_key in runs_a[0][0] else "vid"
-    series_ids = sorted({str(r.get(eff_key, r["vid"])) for r in runs_a[0]})
+    validate_cluster_ids(runs_a, cluster_key)
+    groups = []
+    for rows, predictions in zip(runs_a, runs_b_preds):
+        if not rows or len(rows) != len(predictions):
+            raise ValueError("Each seed needs paired predictions for every test turn")
+        by_series = {}
+        for index, row in enumerate(rows):
+            by_series.setdefault(str(row[cluster_key]), []).append(index)
+        groups.append(by_series)
+    sizes = {sid: len(indices) for sid, indices in groups[0].items()}
+    if any({sid: len(indices) for sid, indices in group.items()} != sizes for group in groups[1:]):
+        raise ValueError("All seeds must cover the same number of turns per series")
+    series_ids = sorted(sizes, key=lambda sid: (sizes[sid], sid))
 
     per_series = {}
+    changed_per_run = {}
     for sid in series_ids:
         seed_diffs = []
-        for rows_a, preds_b in zip(runs_a, runs_b_preds):
-            idx = [i for i, r in enumerate(rows_a) if str(r.get(eff_key, r["vid"])) == sid]
+        seed_changes = []
+        for rows_a, preds_b, group in zip(runs_a, runs_b_preds, groups):
+            idx = group[sid]
             y = [int(rows_a[i]["label"]) for i in idx]
             pa = [int(rows_a[i]["prediction"]) for i in idx]
             pb = [int(preds_b[i]) for i in idx]
             seed_diffs.append(_wf1(y, pa) - _wf1(y, pb))
+            seed_changes.append(sum(a != b for a, b in zip(pa, pb)))
         per_series[sid] = float(np.mean(seed_diffs))
+        changed_per_run[sid] = float(np.mean(seed_changes))
 
     diffs = [per_series[sid] for sid in series_ids]
     loso = []
@@ -3126,7 +3141,7 @@ def series_exact_tests(runs_a, runs_b_preds, cluster_key="series"):
         for drop in series_ids:
             seed_diffs = []
             for rows_a, preds_b in zip(runs_a, runs_b_preds):
-                idx = [i for i, r in enumerate(rows_a) if str(r.get(eff_key, r["vid"])) != drop]
+                idx = [i for i, r in enumerate(rows_a) if str(r[cluster_key]) != drop]
                 y = [int(rows_a[i]["label"]) for i in idx]
                 pa = [int(rows_a[i]["prediction"]) for i in idx]
                 pb = [int(preds_b[i]) for i in idx]
@@ -3134,8 +3149,11 @@ def series_exact_tests(runs_a, runs_b_preds, cluster_key="series"):
             loso.append(float(np.mean(seed_diffs)))
 
     return dict(
-        cluster_key=eff_key,
+        cluster_key=cluster_key,
         n_series=len(series_ids),
+        series_by_size=series_ids,
+        series_turn_counts=sizes,
+        per_series_predictions_changed_per_run=changed_per_run,
         per_series_delta_wf1=per_series,
         n_improved=int(sum(1 for d in diffs if d > 0)),
         n_declined=int(sum(1 for d in diffs if d < 0)),
