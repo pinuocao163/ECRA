@@ -508,6 +508,16 @@ class Parsing(unittest.TestCase):
         self.assertEqual(record["appraisal"], [0.2, 0.84, 0.58, 0.68])
         self.assertEqual(record["hints"], [0.35, 0.38, 0.27])
 
+    def test_appendix_f_annotation_uses_plural_hints_and_unsigned_certainty(self):
+        record = self.parse(json.dumps(dict(
+            label="sad", confidence=0.8,
+            appraisal=dict(valence=-0.75, arousal=-0.2, dominance=-0.5, certainty=-0.3),
+            modality_hints=dict(text=0.2, audio=0.7, visual=0.1),
+        )))
+        self.assertEqual(record["appraisal"], [-0.75, -0.2, -0.5, 0.0])
+        self.assertTrue(np.allclose(record["hints"], [0.2, 0.7, 0.1]))
+        self.assertFalse(record["used_field_defaults"])
+
 
 class CacheFields(unittest.TestCase):
     def test_prior_and_vector_layout(self):
@@ -722,10 +732,14 @@ class Retrieval(unittest.TestCase):
         messages = make_messages(query, stats, examples, "IEMOCAP", [[0, 4], [3, 5], [2, 1]])
         text = messages[1]["content"]
         self.assertIn("happy/excited, angry/frustrated, neutral/sad", text)
-        self.assertIn(query, text)
-        self.assertEqual(text.count("gold label:"), 5)
-        for key in ("label", "confidence", "rationale", "appraisal", "modality_hint"):
+        history, _, target = query.rpartition("\n")
+        speaker, _, utterance = target.partition(": ")
+        self.assertIn(f"Dialogue history (speaker: text): {history}.", text)
+        self.assertIn(f'Target turn — Speaker: {speaker}, Text: "{utterance}"', text)
+        self.assertEqual(text.count("similarity:"), 5)
+        for key in ('"label"', '"confidence"', '"appraisal"', '"modality_hints"'):
             self.assertIn(key, text)
+        self.assertNotIn('"rationale"', text)
 
 
 class ArtifactResources(unittest.TestCase):
@@ -733,9 +747,10 @@ class ArtifactResources(unittest.TestCase):
         from ecra.cache import APPRAISAL_KEYS, HINT_KEYS
 
         schema = json.loads((ROOT / "resources" / "annotation_schema.json").read_text())
-        self.assertEqual(set(schema["required"]), {"label", "confidence", "rationale", "appraisal", "modality_hint"})
+        self.assertEqual(set(schema["required"]), {"label", "confidence", "appraisal", "modality_hints"})
         self.assertEqual(tuple(schema["properties"]["appraisal"]["required"]), APPRAISAL_KEYS)
-        self.assertEqual(tuple(schema["properties"]["modality_hint"]["required"]), HINT_KEYS)
+        self.assertEqual(tuple(schema["properties"]["modality_hints"]["required"]), HINT_KEYS)
+        self.assertEqual(schema["properties"]["appraisal"]["properties"]["certainty"]["minimum"], 0)
         self.assertEqual(set(schema["properties"]["label"]["enum"]), set(LABELS["IEMOCAP"]) | set(LABELS["MELD"]))
 
     def test_defaults_cover_every_label(self):
@@ -748,13 +763,13 @@ class ArtifactResources(unittest.TestCase):
 
     def test_documentation_contains_exact_prompts(self):
         documentation = (ROOT / "docs" / "ANNOTATION.md").read_text(encoding="utf-8")
-        for name in ("system", "user", "example"):
-            template = (ROOT / "resources" / "prompts" / f"{name}.txt").read_text().rstrip("\n")
+        for name in ("system", "user", "example", "mkfm"):
+            template = (ROOT / "resources" / "prompts" / f"{name}.txt").read_text(encoding="utf-8").rstrip("\n")
             self.assertIn("```text\n" + template + "\n```", documentation)
 
     def test_prompt_requests_every_schema_field(self):
-        template = (ROOT / "resources" / "prompts" / "user.txt").read_text()
-        for key in ("label", "confidence", "rationale", "appraisal", "modality_hint", "valence", "arousal", "dominance", "certainty", "text", "audio", "visual"):
+        template = (ROOT / "resources" / "prompts" / "user.txt").read_text(encoding="utf-8")
+        for key in ("label", "confidence", "appraisal", "modality_hints", "valence", "arousal", "dominance", "certainty", "text", "audio", "visual"):
             self.assertIn(key, template)
 
 
@@ -1053,8 +1068,8 @@ class PaperStrictAlignment(unittest.TestCase):
         variant = result["variants"]["small"]
         summary = variant["summary"]
         self.assertEqual(summary["a_pct"], 62.5)
-        self.assertEqual(summary["share_pct"], 62.5)
-        self.assertEqual(summary["same_turns_share_pct"], 62.5)
+        self.assertEqual(summary["share_pct"], 40.0)
+        self.assertEqual(summary["same_turns_share_pct"], 40.0)
         self.assertEqual(summary["n_agree_at_risk"], 1.0)
         self.assertEqual(variant["pooled_rates"]["a_pct"], 40.0)
         self.assertEqual(variant["pooled_rates"]["share_pct"], 40.0)
@@ -1079,6 +1094,8 @@ class PaperStrictAlignment(unittest.TestCase):
         self.assertEqual(result["direct_acc"]["expected_loss_wf1_pp"], 0.65)
         self.assertEqual(result["direct_wf1"]["wrong_choice_pct"], 0.0)
         self.assertEqual(result["direct_wf1"]["expected_loss_wf1_pp"], 0.0)
+        self.assertFalse(result["clean_skip_selected"])
+        self.assertEqual(result["clean_validation_reversal_pct"], 0.0)
 
     def test_filter_and_skip_net_contrasts_use_repairs_and_harms(self):
         from ecra.consensus import filter_replay_analysis
@@ -1086,22 +1103,129 @@ class PaperStrictAlignment(unittest.TestCase):
         cases = [(0, 0, 1, .9), (1, 0, 0, .9), (0, 0, 1, .7), (1, 0, 0, .7), (0, 1, 1, .7)]
         rows = [dict(vid="d", label=0, reference_prediction=b, llm_label=l,
                      prediction=f, gamma=gamma, rho=.7) for b, l, f, gamma in cases]
-        report = filter_replay_analysis([rows], draws=10)["filter_and_skip"]
+        analysis = filter_replay_analysis([rows], draws=10)
+        report = analysis["filter_and_skip"]
         self.assertEqual(report["net_correct_per_run"],
                          dict(all_fuse=-1.0, all_skip=1.0, admitted_fuse=0.0, admitted_skip=1.0))
         self.assertEqual(report["contrasts"]["combined_minus_filtering"], dict(estimate=1.0, ci95=[1.0, 1.0]))
+        self.assertEqual(report["net_correct_by_policy_per_run"]["all"], dict(fuse=-1, veto=0, skip=1))
         self.assertAlmostEqual(report["combined_share_of_separate_gains_pct"], 100 * 2 / 3)
+        filtered = report["policies"]["admitted_fuse"]
+        self.assertEqual(filtered["coverage_pct"], 40)
+        self.assertEqual(filtered["weighted_f1"], 75)
+        self.assertEqual((filtered["repairs_per_run"], filtered["harms_per_run"]), (1, 1))
+        self.assertEqual(report["contrasts"]["combined_minus_skipping"]["ci95"], [0, 0])
+        self.assertAlmostEqual(report["wf1_contrasts"]["combined_minus_filtering"]["mean"], 100 * 8 / 9 - 75)
+        self.assertEqual(analysis["agreement_gap_bonferroni"]["alpha"], .05 / 3)
+
+    def test_step_permutations_preserve_or_break_the_admission_link(self):
+        from ecra.consensus import alternative_filters_replay
+
+        rows = [dict(vid="d", label=0, reference_prediction=0, llm_label=0,
+                     prediction=int(admitted), gamma=.9 if admitted else .7, rho=.7,
+                     base_logits=[1, 0], rel_logits=[0, 1], eta=.75 if admitted else .25)
+                for admitted in (True, False) for _ in range(8)]
+        report = alternative_filters_replay([rows], draws=10, step_permutations=100)
+        across = report["ecra_permuted_across"]
+        within = report["ecra_permuted_within"]
+        self.assertEqual(within["delta_q_agree"], 100.0)
+        self.assertEqual(across["permutations_per_checkpoint"], 100)
+        self.assertLess(abs(across["delta_q_agree"]), 10.0)
+        self.assertEqual(across["a_pct"], report["ecra"]["a_pct"])
+        gap = report["learned_minus_permuted_across_delta_q_agree"]
+        self.assertAlmostEqual(gap["estimate"], 100 - across["delta_q_agree"])
+        self.assertEqual(gap["ci95"], [gap["estimate"], gap["estimate"]])
+
+    def test_by_emotion_groups_undone_repairs_and_harms_by_gold(self):
+        from ecra.consensus import agreement_skipping_by_emotion
+
+        cases = [(0, 0, 1, 0, True), (1, 1, 0, 0, True), (0, 0, 1, 2, True),
+                 (2, 2, 1, 2, True), (2, 2, 0, 2, False), (1, 0, 0, 0, True)]
+        rows = [dict(reference_prediction=b, llm_label=l, prediction=f, label=y, admitted=a)
+                for b, l, f, y, a in cases]
+        result = agreement_skipping_by_emotion([rows, rows], ["happy", "excited", "neutral"], [(0, 1)])
+        by_emotion = result["emotions"]
+        self.assertEqual(by_emotion["happy"]["harms_to_partner_per_run"], 1)
+        self.assertEqual(by_emotion["happy"]["repairs_given_up_per_run"], 1)
+        self.assertEqual(by_emotion["neutral"]["harms_avoided_per_run"], 1)
+        self.assertIsNone(by_emotion["neutral"]["confusable_partner"])
+        self.assertEqual(result["all_emotions"], dict(repairs_given_up_per_run=1, harms_avoided_per_run=2,
+                                                      harms_to_partner_per_run=1))
+
+    def test_mkfm_elicitation_keeps_external_predictions(self):
+        from unittest.mock import patch
+
+        from ecra.generation import generate_mkfm_labels
+
+        example = dict(context="A: Hello", utterance="Great!", acs_text="They got good news.",
+                       vid="d", label=0, reference_prediction=1, prediction=2)
+        with patch("ecra.generation.load_generator", return_value=(None, None)), patch(
+            "ecra.generation.respond", return_value=(["{\"label\": \"happy\", \"confidence\": 0.4}"], [False]),
+        ) as respond_mock:
+            rows = generate_mkfm_labels([example], small_config(), "cpu")
+        self.assertEqual(rows, [dict(example, llm_label=0, valid=True, confidence=0.4)])
+        prompt = respond_mock.call_args.args[2][0]["messages"][0]["content"]
+        self.assertIn('the target utterance "Great!", and the generated commonsense description They got good news.', prompt)
+        self.assertNotIn("reference_prediction", prompt)
+
+    def test_matched_retraining_uses_the_intersection_and_pooled_counts(self):
+        from ecra.consensus import matched_retraining_harm_rates
+
+        replay = [dict(vid="d", turn_id=i, label=0, reference_prediction=0, llm_label=llm,
+                       prediction=1, admitted=True, gamma=gamma, rho=.7)
+                  for i, (llm, gamma) in enumerate(((0, .9), (1, .9), (0, .9), (0, .7), (1, .9)))]
+        ecra = [dict(row, prediction=0) for row in replay]
+        ecra[0]["admitted"] = False
+        ecra[2]["reference_prediction"] = 1
+        ecra[4]["prediction"] = 1
+        report = matched_retraining_harm_rates([replay], [ecra[::-1]], draws=10)
+        agree, disagree = (report["groups"][group] for group in ("agree", "disagree"))
+        self.assertEqual(agree["count"], 0)
+        self.assertIsNone(agree["ci95"])
+        self.assertEqual(disagree["count"], 2)
+        self.assertEqual(disagree["replay_harms"], 2)
+        self.assertEqual(disagree["ecra_harms"], 1)
+        self.assertEqual(disagree["delta_q_pp"], -50.0)
+        self.assertEqual(disagree["ci95"], [-50.0, -50.0])
+        self.assertEqual(report["replay_admitted"]["agree"]["total_ref_ok"], 2)
+
+    def test_cross_corpus_uses_source_rates_and_target_agreement_accuracy(self):
+        from ecra.consensus import cross_corpus_break_even
+
+        def rows(right_pred, wrong_pred):
+            return [dict(label=0, reference_prediction=b, llm_label=b, prediction=f, admitted=True)
+                    for b, f in ((0, right_pred), (1, wrong_pred))]
+
+        harmful, helpful = rows(1, 1), rows(0, 0)
+        report = cross_corpus_break_even({"A": ([harmful], [helpful]), "B": ([helpful], [harmful])})
+        self.assertEqual(report["B"]["observed_delta_acc"], 50.0)
+        self.assertEqual(report["B"]["sources"]["A"],
+                         dict(val_ceiling_pct=0.0, forecast_delta_acc=50.0, sign_correct=True))
+        self.assertFalse(report["B"]["sources"]["B"]["sign_correct"])
+
+    def test_weighted_f1_first_order_includes_wrong_to_wrong_changes(self):
+        from ecra.consensus import weighted_f1_change_terms
+
+        gold = np.array([0, 0, 1, 1, 2, 2])
+        fused = np.array([0, 1, 1, 1, 2, 0])
+        skipped = np.array([0, 0, 1, 1, 2, 1])
+        result = weighted_f1_change_terms(gold, fused, skipped, 3)
+        self.assertAlmostEqual(result["repair_pp"], 100 / 6 * (0.5 * 1.5 + 0.4 * 0.8))
+        self.assertAlmostEqual(result["wrong_to_wrong_pp"], 100 / 6 * (0.5 * 0.5 - 0.4 * 0.8))
+        self.assertEqual(result["harm_pp"], 0)
 
     def test_external_skip_scores_full_test_set(self):
         from ecra.consensus import evaluate_external_predictions
 
         agreement = dict(vid="a", label=0, reference_prediction=0, llm_label=0, prediction=1)
         invalid = dict(vid="b", label=0, reference_prediction=1, prediction=0, valid=False)
-        report = evaluate_external_predictions([[agreement, invalid]], n_draws=10)
+        report = evaluate_external_predictions([[agreement, invalid]], val_runs=[[agreement]], n_draws=10)
         self.assertAlmostEqual(report["default_wf1"], 100 * 2 / 3)
         self.assertEqual(report["skip_wf1"], 100.0)
         self.assertEqual(report["agreement_share_pct"], 50.0)
         self.assertEqual(report["skip_minus_default_ci"]["n_clusters"], 2)
+        self.assertEqual(report["forecast_delta_acc"], 50.0)
+        self.assertEqual(report["observed_delta_acc"], 50.0)
 
     def test_asr_features_replace_only_test_text_and_compute_corpus_wer(self):
         from ecra.data import replace_test_transcripts
@@ -1576,9 +1700,10 @@ class PaperStrictAlignment(unittest.TestCase):
         self.assertEqual(len(ex), 5)
 
         no_av = make_messages(q, st, ex, "IEMOCAP", [[0, 4]], prompt_variant="no_av")[1]["content"]
-        self.assertNotIn("Audio-visual statistics", no_av)
+        self.assertNotIn("Audio summary", no_av)
+        self.assertNotIn("Visual summary", no_av)
         reord = make_messages(q, st, ex, "IEMOCAP", [[0, 4]], prompt_variant="reordered")[1]["content"]
-        self.assertLess(reord.find("Retrieved labeled examples"), reord.find("Choose exactly one emotion label"))
+        self.assertLess(reord.find("Top-5 retrieved training examples"), reord.find("Allowed labels"))
 
     def test_external_model_evaluation_matches_mkfm_protocol(self):
         from ecra.consensus import evaluate_external_predictions
@@ -2009,8 +2134,7 @@ class PaperStrictAlignment(unittest.TestCase):
     def test_readme_matches_paper_title_and_artifacts(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn(
-            "Reliability Filtering Increases the Share of Consensus-Breaking Errors "
-            "in Multimodal Emotion Recognition with LLM Annotations",
+            "When Reliable LLM Annotations Lead to Harmful Fusion in Multimodal Emotion Recognition",
             readme,
         )
         for token in ("filter-replay", "permute-fields", "recompute-support", "filter_intervals.py", "run_heldout.sh"):
@@ -2184,9 +2308,9 @@ class PaperStrictAlignment(unittest.TestCase):
 
         rows = [
             dict(vid="d", turn_id=0, label=0, reference_prediction=0, llm_label=0,
-                 prediction=1, valid=True, admitted=True),
+                 prediction=1, valid=True, admitted=True, gamma=.9, rho=.7),
             dict(vid="d", turn_id=1, label=0, reference_prediction=0, llm_label=1,
-                 prediction=1, valid=True, admitted=True),
+                 prediction=1, valid=True, admitted=True, gamma=.9, rho=.7),
         ]
         with tempfile.TemporaryDirectory() as root:
             work = Path(root)
@@ -2203,6 +2327,9 @@ class PaperStrictAlignment(unittest.TestCase):
             self.assertEqual(stats["unfiltered"]["consensus_breaking_share_pct"], 50.0)
             self.assertEqual(stats["ecra"]["consensus_breaking_share_pct"], 100.0)
             self.assertEqual(stats["ecra"]["harms_per_run"], 1.0)
+            self.assertEqual(stats["ecra"]["net_correct_by_policy_per_run"], dict(fuse=-1, veto=-1, skip=0))
+            self.assertEqual(report["matched_retraining"]["groups"]["agree"]["count"], 1)
+            self.assertEqual(report["matched_retraining"]["groups"]["disagree"]["count"], 0)
             write_jsonl(path, [dict(rows[0], label=1), rows[1]])
             with self.assertRaisesRegex(ValueError, "different labeled test turns"):
                 command_summarize_safeguards(args, small_config())

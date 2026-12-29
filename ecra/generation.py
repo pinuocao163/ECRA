@@ -7,6 +7,7 @@ import torch
 
 from .cache import parse_response, read_jsonl, write_jsonl
 from .data import LABELS
+from .retrieval import make_mkfm_messages
 
 
 def load_generator(path, device):
@@ -108,6 +109,8 @@ def generate_annotations(config, work, device, generator=None):
             for item, response, cut in zip(items, responses, truncated):
                 record = {key: item[key] for key in ("vid", "turn_id", "split", "examples")}
                 record.update(response=response, truncated=cut)
+                if "annotation_format" in item:
+                    record["annotation_format"] = item["annotation_format"]
                 handle.write(json.dumps(record, ensure_ascii=False) + "\n")
             handle.flush()
             print(
@@ -115,6 +118,26 @@ def generate_annotations(config, work, device, generator=None):
                 f"in {time.time() - started:.0f}s",
                 flush=True,
             )
+
+
+def generate_mkfm_labels(rows, config, device, generator=None):
+    """Elicit labels from exported MKFM ACS text without applying the ECRA gate."""
+    if not rows:
+        raise ValueError("provide MKFM prediction rows to annotate")
+    prompts = [dict(messages=make_mkfm_messages(row, config["dataset"])) for row in rows]
+    labels = LABELS[config["dataset"]]
+    tokenizer, model = load_generator(generator or config["generator"], device)
+    batch_size = config["generation_batch_size"]
+    annotated = []
+    for start in range(0, len(rows), batch_size):
+        responses, _ = respond(tokenizer, model, prompts[start : start + batch_size], config, device)
+        for row, response in zip(rows[start : start + batch_size], responses):
+            record = parse_response(response, labels, config["default_confidence"])
+            annotated.append(dict(
+                row, llm_label=labels.index(record["label"]) if record["valid"] else -1,
+                valid=record["valid"], confidence=record["confidence_raw"],
+            ))
+    return annotated
 
 
 def compute_self_consistency_score(sampled_responses, cached_label, labels, default_confidence=0.5):
@@ -142,7 +165,7 @@ def sample_self_consistency(
 ):
     """Sample k stochastic annotations per turn and compute self-consistency vs. the cached label.
 
-    Matches Appendix B Table 11 ('Self-consistency: share of sampled annotations that repeat
+    Matches Appendix B Table 12 ('Self-consistency: share of sampled annotations that repeat
     the cached label'). Writes self_consistency.jsonl and updates cache_file with the score.
     """
     if temperature <= 0.0 or n_samples < 1:

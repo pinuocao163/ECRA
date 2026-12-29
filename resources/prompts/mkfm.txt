@@ -1,0 +1,1 @@
+Given the dialogue context {context}, the target utterance "{utterance}", and the generated commonsense description {acs_text}, classify the speaker's emotion into exactly one label from {label_set}. Output strictly valid JSON: {{"label": "<label>", "confidence": <float in [0,1]>}}.

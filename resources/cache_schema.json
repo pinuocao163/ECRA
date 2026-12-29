@@ -12,7 +12,7 @@
     "confidence_oof": "float in [0, 1] (held-out fold calibrated probability; present on valid training records)",
     "confidence": "float in [0, 1] (calibrated confidence gamma_i used by the model; present when valid=true)",
     "correct": "float in {0.0, 1.0} (label correctness indicator; present when valid=true)",
-    "appraisal": "array[4] float in [-1, 1] ([valence, arousal, dominance, certainty])",
+    "appraisal": "array[4] ([valence, arousal, dominance] in [-1, 1], certainty in [0, 1] for Appendix F records)",
     "hints": "array[3] nonnegative float summing to 1 ([text, audio, visual])",
     "support": "array[4] float in [0, 1] ([top_s, mean_s, mean_s_mm, neighbor_vote_frac]; present when valid=true)",
     "cues": "array[3] float ([g_pos, g_low, g_ctrl]; present when valid=true)",

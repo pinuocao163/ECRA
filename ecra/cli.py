@@ -17,6 +17,7 @@ from .cache import (
 )
 from .consensus import (
     accept_reject_harm_breakdown,
+    agreement_skipping_by_emotion,
     alternative_filters_replay,
     better_llm_bounds,
     bonferroni_alpha,
@@ -26,6 +27,7 @@ from .consensus import (
     compare_variant_log_odds,
     conditional_calibration_audit,
     consensus_breaking_breakdown,
+    cross_corpus_break_even,
     disagreement_selection_diagnostics,
     evaluate_external_predictions,
     filter_replay_analysis,
@@ -39,6 +41,7 @@ from .consensus import (
     label_conflict_oracle,
     margin_quartile_analysis,
     matched_rate_disagreement_adoption,
+    matched_retraining_harm_rates,
     midpoint_decomposition,
     odds_and_lambda,
     paired_multiseed_cluster_bootstrap_metric_diff,
@@ -59,7 +62,7 @@ from .consensus import (
 )
 from .data import (
     LABELS, dialogue_split_index, load_config, load_features, make_splits,
-    prepare_m3ed_visual, replace_test_transcripts,
+    prepare_m3ed_visual, replace_test_transcripts, speaker_name,
 )
 from .engine import (
     classification_metrics,
@@ -70,9 +73,9 @@ from .engine import (
     run_causal_audit,
     select_admission_thresholds,
 )
-from .generation import generate_annotations, sample_self_consistency
+from .generation import generate_annotations, generate_mkfm_labels, sample_self_consistency
 from .model import ECRA
-from .retrieval import DualCueRetrieval, make_messages
+from .retrieval import DualCueRetrieval, causal_context, make_messages
 
 EXAMPLE_FIELDS = ("vid", "turn_id", "label", "score", "text_score", "multimodal_score")
 LOCAL_PATHS = ("features", "partitions", "generator")
@@ -155,6 +158,7 @@ def _write_prompts(features, splits, config, work, prompt_variant="original", ba
                         vid=vid,
                         turn_id=turn,
                         split=split,
+                        annotation_format="appendix_f",
                         messages=make_messages(
                             query,
                             stats,
@@ -162,6 +166,11 @@ def _write_prompts(features, splits, config, work, prompt_variant="original", ba
                             config["dataset"],
                             pairs,
                             prompt_variant=prompt_variant,
+                            target=(
+                                causal_context(features, vid, turn, retrieval.window, include_target=False),
+                                speaker_name(features["speakers"][vid][turn]),
+                                features["sentences"][vid][turn],
+                            ),
                         ),
                         examples=[{key: e[key] for key in EXAMPLE_FIELDS} for e in examples],
                     )
@@ -185,6 +194,19 @@ def command_recompute_support(args, config):
 
 def command_generate(args, config):
     generate_annotations(config, args.work, args.device, args.generator)
+
+
+def command_elicit_mkfm_labels(args, config):
+    if not args.mkfm_input:
+        raise ValueError("elicit-mkfm-labels requires --mkfm-input with ACS text and predictions")
+    source = Path(args.mkfm_input)
+    output = Path(args.output) if args.output else source.with_name(f"{source.stem}_annotated.jsonl")
+    if source.resolve() == output.resolve():
+        raise ValueError("choose a separate output for the annotated predictions")
+    rows = generate_mkfm_labels(read_jsonl(source), config, args.device, generator=args.generator)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    write_jsonl(output, rows)
+    print(f"wrote {len(rows)} annotated MKFM predictions to {output}")
 
 
 def command_self_consistency(args, config):
@@ -920,6 +942,9 @@ def command_replay(args, config):
             )
             for rule in ("ecra_dis", "gamma_threshold", "p_llm_threshold")
         }
+    by_emotion = agreement_skipping_by_emotion(test_runs_all, LABELS[config["dataset"]], config["confusable_pairs"])
+    by_emotion["all_emotions"]["macro_f1_delta"] = agg["macro_f1_skip_minus_ecra"]
+    agg["agreement_skipping_by_emotion"] = by_emotion
     if len(val_runs_all) == len(reports) and val_runs_all:
         pooled_val_ag = pooled_break_even_stats(val_runs_all, group="agree", admitted_only=True)
         mean_test_total = float(np.mean([len(rs) for rs in test_runs_all]))
@@ -1150,7 +1175,7 @@ def command_sweep(args, config):
             raise FileNotFoundError(f"val_predictions.jsonl required for sweep in {path}")
         val_runs_all.append(read_jsonl(val_path))
 
-    # Pool validation counts across the matched seeds for Table 12.
+    # Pool validation counts across the matched seeds for Table 13.
     validate_cluster_ids(val_runs_all, cluster_key)
     pooled_val_ag = pooled_break_even_stats(val_runs_all, group="agree", admitted_only=True)
     val_be_ci = validation_breakeven_ci(
@@ -1280,6 +1305,10 @@ def command_sweep(args, config):
             obs_delta_acc_sd=float(np.mean([e["obs_delta_acc_sd"] for e in lvl_entries])),
             obs_delta_wf1=float(np.mean([e["obs_delta_wf1"] for e in lvl_entries])),
             obs_delta_wf1_ci95=[ci_wf1["ci_low"], ci_wf1["ci_high"]],
+            wf1_first_order={
+                key: np.mean([e["wf1_first_order"][key] for e in lvl_entries], axis=0).tolist()
+                for key in lvl_entries[0]["wf1_first_order"]
+            },
         )
         if lvl_name in level_val_preds:
             entry_agg["validation_policy_risk"] = validation_policy_risk(
@@ -1340,17 +1369,35 @@ def command_sweep(args, config):
     )
 
 
-def read_named_prediction_runs(entries, option):
+def read_named_prediction_runs(entries, option, split="test"):
     runs = {}
     for entry in entries or ():
         name, separator, directory = entry.partition("=")
         if not separator or not name or not directory or name in runs:
             raise ValueError(f"provide each {option} as a unique NAME=RUN_DIRECTORY")
-        paths = sorted(Path(directory).glob("*/test_predictions.jsonl"))
+        paths = sorted(Path(directory).glob(f"*/{split}_predictions.jsonl"))
         if not paths:
-            raise FileNotFoundError(f"no seed test predictions in {directory}")
+            raise FileNotFoundError(f"no seed {split} predictions in {directory}")
         runs[name] = {int(p.parent.name): read_jsonl(p) for p in paths}
     return runs
+
+
+def command_compare_break_even(args, config):
+    if not args.corpus_run:
+        raise ValueError("compare-break-even requires --corpus-run NAME=RUN_DIRECTORY")
+    tests = read_named_prediction_runs(args.corpus_run, "--corpus-run")
+    validation = read_named_prediction_runs(args.corpus_run, "--corpus-run", split="val")
+    corpora = {}
+    for name, test in tests.items():
+        seeds = sorted(args.seeds or config["seeds"])
+        if any(seed not in test or seed not in validation[name] for seed in seeds):
+            raise ValueError(f"{name} is missing requested validation or test seeds")
+        corpora[name] = ([validation[name][seed] for seed in seeds], [test[seed] for seed in seeds])
+    report = cross_corpus_break_even(corpora)
+    output = Path(args.output) if args.output else Path(args.work) / "cross_corpus_break_even.json"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(f"wrote cross-corpus break-even analysis to {output}")
 
 
 def command_compare_llms(args, config):
@@ -1366,7 +1413,7 @@ def command_compare_llms(args, config):
 
 
 def command_summarize_safeguards(args, config):
-    """Summarize the separately trained Table 1 variants on matched test turns."""
+    """Summarize the retrained safeguards in Tables 6, 7, and 10."""
     work = Path(args.work)
     entries = [f"unfiltered={work / 'ablations/all_records_xi'}",
                f"ecra={work / (args.name or 'runs')}"]
@@ -1409,6 +1456,11 @@ def command_summarize_safeguards(args, config):
             agree=agree,
             disagree=disagree,
         )
+        net = stats["all"]["repairs"] - stats["all"]["harms"]
+        oracle = summary[name]["label_conflict_oracle"]
+        summary[name]["net_correct_by_policy_per_run"] = dict(
+            fuse=net, veto=net + oracle["oracle_net"], skip=net + oracle["skip_net"],
+        )
     unf = summary["unfiltered"]
     for name, entry in summary.items():
         if name == "unfiltered":
@@ -1419,6 +1471,23 @@ def command_summarize_safeguards(args, config):
             disagree=float(100.0 * (1.0 - entry["disagree"]["harms"] / unf["disagree"]["harms"])) if unf["disagree"]["harms"] > 0 else 0.0,
         )
     report = dict(seeds=seeds, separately_trained=summary)
+    table7 = matched_retraining_harm_rates(
+        matched["unfiltered"], matched["ecra"],
+        delta_gamma=config["confidence_threshold"], delta_rho=config["support_threshold"],
+        cluster_key=getattr(args, "cluster_key", None) or config.get("cluster_key", "vid"),
+        draws=getattr(args, "bootstrap_draws", 10000), seed=config["seeds"][0],
+    )
+    report["matched_retraining"] = table7
+    report["retraining_vs_filter_replay"] = {}
+    for group in ("agree", "disagree"):
+        replay_stats = table7["replay_admitted"][group]
+        replay_q = replay_stats["harm_rate"] if replay_stats["total_ref_ok"] else None
+        ecra_stats = summary["ecra"][group]
+        ecra_q = ecra_stats["harm_rate"] if ecra_stats["total_ref_ok"] else None
+        report["retraining_vs_filter_replay"][group] = dict(
+            replay_q_pct=replay_q, ecra_q_pct=ecra_q,
+            relative_change_pct=100 * (ecra_q / replay_q - 1) if replay_q and ecra_q is not None else None,
+        )
     for variant in ("ecra", "filter_only"):
         if variant in matched:
             decomposition = compare_variant_log_odds(matched["unfiltered"], matched[variant])
@@ -1663,6 +1732,7 @@ COMMANDS = {
     "splits": command_splits,
     "prompts": command_prompts,
     "generate": command_generate,
+    "elicit-mkfm-labels": command_elicit_mkfm_labels,
     "self-consistency": command_self_consistency,
     "calibrate": command_calibrate,
     "recompute-support": command_recompute_support,
@@ -1678,6 +1748,7 @@ COMMANDS = {
     "permute-fields": command_permute_fields,
     "sweep": command_sweep,
     "compare-llms": command_compare_llms,
+    "compare-break-even": command_compare_break_even,
     "summarize-safeguards": command_summarize_safeguards,
     "compare-baselines": command_compare_baselines,
     "summarize-heldout": command_summarize_heldout,
@@ -1693,6 +1764,7 @@ def main():
     parser.add_argument("--work", required=True)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--generator")
+    parser.add_argument("--mkfm-input", help="JSONL with MKFM predictions, dialogue context, utterance, and ACS text")
     parser.add_argument("--cache-file")
     parser.add_argument("--self-consistency-file")
     parser.add_argument("--output")
@@ -1743,6 +1815,7 @@ def main():
     )
     parser.add_argument("--filter-score-key")
     parser.add_argument("--llm-run", action="append", help="NAME=RUN_DIRECTORY for compare-llms")
+    parser.add_argument("--corpus-run", action="append", help="NAME=RUN_DIRECTORY for compare-break-even")
     parser.add_argument("--baseline-run", action="append", help="NAME=RUN_DIRECTORY for compare-baselines")
     parser.add_argument("--asr-features", help="Whisper transcripts and their text features for asr-replay")
     parser.add_argument("--baseline-llm", default="Qwen2.5-1.5B")

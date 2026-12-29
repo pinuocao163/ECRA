@@ -93,6 +93,11 @@ def numeric_fields(parsed, field, keys):
     return [finite_number(source.get(key)) if isinstance(source, dict) else None for key in keys]
 
 
+def annotation_hints(parsed):
+    field = "modality_hints" if "modality_hints" in parsed else "modality_hint"
+    return numeric_fields(parsed, field, HINT_KEYS)
+
+
 def fit_field_defaults(training_fields, labels):
     """Average observed fields by LLM label within the current training partition."""
     observations = {label: [[] for _ in range(7)] for label in labels}
@@ -101,7 +106,9 @@ def fit_field_defaults(training_fields, labels):
         if label is None:
             continue
         appraisal = numeric_fields(parsed, "appraisal", APPRAISAL_KEYS)
-        hints = numeric_fields(parsed, "modality_hint", HINT_KEYS)
+        if "modality_hints" in parsed and appraisal[-1] is not None:
+            appraisal[-1] = max(appraisal[-1], 0.0)
+        hints = annotation_hints(parsed)
         for column, value in zip(observations[label][:4], appraisal):
             if value is not None:
                 column.append(float(np.clip(value, -1.0, 1.0)))
@@ -131,9 +138,11 @@ def normalize_response(parsed, mode, labels, default_confidence, class_defaults)
         label, ([0.0, 0.0, 0.0, confidence], [1 / 3, 1 / 3, 1 / 3])
     )
     appraisal_values = numeric_fields(parsed, "appraisal", APPRAISAL_KEYS)
-    hint_values = numeric_fields(parsed, "modality_hint", HINT_KEYS)
+    hint_values = annotation_hints(parsed)
     appraisal = [fallback if value is None else min(max(value, -1.0), 1.0)
                  for value, fallback in zip(appraisal_values, fallback_appraisal)]
+    if "modality_hints" in parsed:
+        appraisal[-1] = max(appraisal[-1], 0.0)
     hints = [fallback if value is None else max(value, 0.0)
              for value, fallback in zip(hint_values, fallback_hints)]
     used_field_defaults = None in appraisal_values or None in hint_values or sum(hints) <= 0
@@ -244,6 +253,9 @@ def calibrate_records(raw_records, features, splits, config):
     labels = LABELS[config["dataset"]]
     check_annotation_records(raw_records, features, splits)
     responses = [response_fields(raw["response"]) for raw in raw_records]
+    for raw, (fields, _) in zip(raw_records, responses):
+        if raw.get("annotation_format") == "appendix_f":
+            fields.setdefault("modality_hints", fields.get("modality_hint"))
     defaults = fit_field_defaults(
         (fields for raw, (fields, _) in zip(raw_records, responses) if raw["split"] == "train"),
         labels,

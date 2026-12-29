@@ -4,10 +4,10 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from .data import LABELS, RESOURCES, speaker_name
 
 
-def causal_context(features, vid, turn, window):
+def causal_context(features, vid, turn, window, include_target=True):
     return "\n".join(
         f"{speaker_name(features['speakers'][vid][i])}: {features['sentences'][vid][i]}"
-        for i in range(max(0, turn - window), turn + 1)
+        for i in range(max(0, turn - window), turn + int(include_target))
     )
 
 
@@ -117,6 +117,10 @@ class DualCueRetrieval:
             )
             for index in ranked
         ]
+        for example in examples:
+            source, index = example["vid"], example["turn_id"]
+            example["history"] = causal_context(self.features, source, index, self.window, include_target=False)
+            example["utterance"] = self.features["sentences"][source][index]
         return query, stats, examples
 
 
@@ -124,74 +128,43 @@ def read_template(name):
     return (RESOURCES / "prompts" / f"{name}.txt").read_text(encoding="utf-8").rstrip("\n")
 
 
-def make_messages(query, stats, examples, dataset, pairs, prompt_variant="original"):
+def make_messages(query, stats, examples, dataset, pairs, prompt_variant="original", *, target=None):
     labels = LABELS[dataset]
-    example_template = read_template("example")
-    if prompt_variant == "no_av":
-        demonstrations = "\n\n".join(
-            f"Example {index + 1} (gold label: {example['label']}):\n{example['context']}"
-            for index, example in enumerate(examples)
-        )
-        prompt = read_template("user").format(
-            labels=", ".join(labels),
-            pairs=", ".join(f"{labels[a]}/{labels[b]}" for a, b in pairs),
-            examples=demonstrations,
-            statistics="omitted",
-            context=query,
-        )
-        filtered = [
-            line
-            for line in prompt.splitlines()
-            if not line.startswith("Audio-visual statistics order:")
-            and not line.startswith("Current audio-visual statistics:")
-        ]
-        prompt = "\n".join(filtered)
-    elif prompt_variant == "reordered":
-        demonstrations = "\n\n".join(
-            example_template.format(
-                index=index + 1,
-                label=example["label"],
-                context=example["context"],
-                statistics=example["multimodal_stats"],
-            )
-            for index, example in enumerate(examples)
-        )
-        pair_str = ", ".join(f"{labels[a]}/{labels[b]}" for a, b in pairs)
-        prompt = (
-            f"Retrieved labeled examples from training dialogues:\n{demonstrations}\n\n"
-            "Audio-visual statistics order: audio mean absolute value, SD, maximum absolute value, "
-            "mean absolute change; then the same four statistics for visual features. "
-            "These are feature statistics, not direct emotion measurements.\n"
-            f"Current audio-visual statistics: {stats}\n\n"
-            f"Causal dialogue context ending at the target utterance:\n{query}\n\n"
-            f"Choose exactly one emotion label from: {', '.join(labels)}.\n"
-            "Return only one JSON object with keys label, confidence, rationale, appraisal, modality_hint.\n"
-            "confidence is label-correctness confidence in [0,1]. appraisal contains valence, arousal, "
-            "dominance, certainty in [-1,1]. certainty is signed affective certainty: negative means "
-            "hesitation or uncertainty, zero means indeterminate, positive means increasing affective certainty. "
-            "modality_hint contains nonnegative text, audio, visual weights summing to one.\n"
-            f"Use VAD to separate confusing pairs such as {pair_str}.\n"
-            "Use retrieved examples to calibrate label boundaries and modality reliability. Do not copy labels blindly.\n"
-            "Predict the emotion of the last utterance only. Do not use markdown or extra text."
-        )
+    if target is None:
+        history, _, turn = query.rpartition("\n")
+        speaker, _, utterance = turn.partition(": ")
     else:
-        demonstrations = "\n\n".join(
-            example_template.format(
-                index=index + 1,
-                label=example["label"],
-                context=example["context"],
-                statistics=example["multimodal_stats"],
-            )
-            for index, example in enumerate(examples)
+        history, speaker, utterance = target
+    example_template = read_template("example")
+    demonstrations = "\n".join(
+        example_template.format(
+            index=index + 1, label=example["label"], score=example["score"],
+            context=example["history"], utterance=example["utterance"],
         )
-        prompt = read_template("user").format(
-            labels=", ".join(labels),
-            pairs=", ".join(f"{labels[a]}/{labels[b]}" for a, b in pairs),
-            examples=demonstrations,
-            statistics=stats,
-            context=query,
-        )
+        for index, example in enumerate(examples)
+    )
+    template = read_template("user")
+    if prompt_variant == "no_av":
+        template = template.replace(", Audio summary: {audio_stats}, Visual summary: {visual_stats}", "")
+    elif prompt_variant == "reordered":
+        allowed, pairs_line, history_line, target_line, examples_line, output = template.splitlines()
+        template = "\n".join([examples_line, history_line, target_line, allowed, pairs_line, output])
+    elif prompt_variant != "original":
+        raise ValueError(f"Unknown prompt variant: {prompt_variant}")
+    prompt = template.format(
+        label_set=", ".join(labels), confusable_pairs=", ".join(f"{labels[a]}/{labels[b]}" for a, b in pairs),
+        context=history, speaker=speaker, utterance=utterance, audio_stats=stats[:4],
+        visual_stats=stats[4:], examples=demonstrations,
+    )
     return [
         dict(role="system", content=read_template("system")),
         dict(role="user", content=prompt),
     ]
+
+
+def make_mkfm_messages(row, dataset):
+    prompt = read_template("mkfm").format(
+        context=row["context"], utterance=row["utterance"], acs_text=row["acs_text"],
+        label_set=", ".join(LABELS[dataset]),
+    )
+    return [dict(role="user", content=prompt)]
