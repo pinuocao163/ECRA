@@ -55,7 +55,7 @@ def respond(
     ).to(device)
     gen_kwargs = dict(
         do_sample=do_sample,
-        temperature=temperature,
+        temperature=temperature if do_sample else None,
         top_p=top_p if do_sample else None,
         top_k=None,
         num_return_sequences=num_return_sequences,
@@ -120,7 +120,14 @@ def generate_annotations(config, work, device, generator=None):
             )
 
 
-def generate_mkfm_labels(rows, config, device, generator=None):
+def append_label_to_acs_text(acs_text, label):
+    """Append the elicited label sentence to ACS text (Appendix E, 'Label in the text')."""
+    base = str(acs_text or "").rstrip()
+    sentence = f"The speaker's emotion is {label}."
+    return f"{base} {sentence}".strip() if base else sentence
+
+
+def generate_mkfm_labels(rows, config, device, generator=None, append_label_to_acs=False):
     """Elicit labels from exported MKFM ACS text without applying the ECRA gate."""
     if not rows:
         raise ValueError("provide MKFM prediction rows to annotate")
@@ -133,10 +140,15 @@ def generate_mkfm_labels(rows, config, device, generator=None):
         responses, _ = respond(tokenizer, model, prompts[start : start + batch_size], config, device)
         for row, response in zip(rows[start : start + batch_size], responses):
             record = parse_response(response, labels, config["default_confidence"])
-            annotated.append(dict(
+            entry = dict(
                 row, llm_label=labels.index(record["label"]) if record["valid"] else -1,
                 valid=record["valid"], confidence=record["confidence_raw"],
-            ))
+            )
+            if append_label_to_acs and record["valid"]:
+                entry["acs_text_with_label"] = append_label_to_acs_text(
+                    row.get("acs_text", ""), record["label"]
+                )
+            annotated.append(entry)
     return annotated
 
 

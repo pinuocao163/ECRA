@@ -98,7 +98,7 @@ def annotation_hints(parsed):
     return numeric_fields(parsed, field, HINT_KEYS)
 
 
-def fit_field_defaults(training_fields, labels):
+def fit_field_defaults(training_fields, labels, clamp_certainty=False):
     """Average observed fields by LLM label within the current training partition."""
     observations = {label: [[] for _ in range(7)] for label in labels}
     for parsed in training_fields:
@@ -106,7 +106,7 @@ def fit_field_defaults(training_fields, labels):
         if label is None:
             continue
         appraisal = numeric_fields(parsed, "appraisal", APPRAISAL_KEYS)
-        if "modality_hints" in parsed and appraisal[-1] is not None:
+        if (clamp_certainty or "modality_hints" in parsed) and appraisal[-1] is not None:
             appraisal[-1] = max(appraisal[-1], 0.0)
         hints = annotation_hints(parsed)
         for column, value in zip(observations[label][:4], appraisal):
@@ -118,8 +118,10 @@ def fit_field_defaults(training_fields, labels):
     defaults = {}
     for label, columns in observations.items():
         appraisal, hints = CLASS_DEFAULTS[label]
+        if clamp_certainty:
+            appraisal = list(appraisal[:3]) + [max(appraisal[3], 0.0)]
         fitted = [float(np.mean(values)) if values else fallback
-                  for values, fallback in zip(columns, appraisal + hints)]
+                  for values, fallback in zip(columns, list(appraisal) + list(hints))]
         defaults[label] = (fitted[:4], fitted[4:])
     return defaults
 
@@ -256,9 +258,14 @@ def calibrate_records(raw_records, features, splits, config):
     for raw, (fields, _) in zip(raw_records, responses):
         if raw.get("annotation_format") == "appendix_f":
             fields.setdefault("modality_hints", fields.get("modality_hint"))
+    appendix_f_records = any(
+        raw.get("annotation_format") == "appendix_f" or "modality_hints" in fields
+        for raw, (fields, _) in zip(raw_records, responses)
+    )
     defaults = fit_field_defaults(
         (fields for raw, (fields, _) in zip(raw_records, responses) if raw["split"] == "train"),
         labels,
+        clamp_certainty=appendix_f_records,
     )
     parsed = []
     for raw, (fields, mode) in zip(raw_records, responses):
@@ -519,7 +526,10 @@ def corrupt_cache_records(
                 fb_app, fb_hints = CLASS_DEFAULTS.get(
                     new_label, ([0.0, 0.0, 0.0, 0.5], [1 / 3, 1 / 3, 1 / 3])
                 )
-                rec["appraisal"] = list(fb_app)
+                fb_app = list(fb_app)
+                if rec.get("appraisal") and float(rec["appraisal"][-1]) >= 0.0:
+                    fb_app[-1] = max(float(fb_app[-1]), 0.0)
+                rec["appraisal"] = fb_app
                 rec["hints"] = list(fb_hints)
             rec["cues"] = vad_cues(rec["appraisal"])
         if examples:

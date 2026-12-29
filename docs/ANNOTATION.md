@@ -101,7 +101,7 @@ Label aliases ([`resources/field_defaults.json`](../resources/field_defaults.jso
 | joyful | joy |
 | frustration | frustrated |
 
-During calibration, missing fields use the mean of observed values for the LLM's annotated class on the current training partition. Appraisals are clipped before averaging, and complete nonnegative hint vectors are normalized before averaging. Each OOF run fits these statistics on its own training dialogues. The calibration report records the fitted defaults and how many valid rows used them. When no training observations exist for a class or field, the parser uses the fallback values below, with certainty clipped to [0, 1] for the Appendix F format. The values come from [`resources/field_defaults.json`](../resources/field_defaults.json).
+During calibration, missing fields use the mean of observed values for the LLM's annotated class on the current training partition. Appraisals are clipped before averaging (with certainty clipped to `[0, 1]` for Appendix F records), and complete nonnegative hint vectors are normalized before averaging. Each OOF run fits these statistics on its own training dialogues. The calibration report records the fitted defaults and how many valid rows used them. When no training observations exist for a class or field, the parser uses the fallback values below, clipping fallback certainty to `[0, 1]` for Appendix F records (negative certainty values below apply only to legacy `modality_hint` caches). The values come from [`resources/field_defaults.json`](../resources/field_defaults.json).
 
 | Label | Valence | Arousal | Dominance | Certainty | Text hint | Audio hint | Visual hint |
 |---|---:|---:|---:|---:|---:|---:|---:|

@@ -50,7 +50,7 @@ class ECRA(nn.Module):
         self.consensus_eps = config.get("consensus_eps", 1e-4)
         self.fusion_mode = config.get("fusion_mode", "ecra")
         self.e2e_use_cache_fields = (
-            self.fusion_mode == "e2e_gate" and config.get("e2e_use_cache_fields", False)
+            self.fusion_mode == "e2e_gate" and config.get("e2e_use_cache_fields", True)
         )
         self.admission_mode = config.get("admission_mode", "hard")
         self.admission_temp = config.get("admission_temp", 20.0)
@@ -85,7 +85,8 @@ class ECRA(nn.Module):
             self.reductions = nn.ModuleDict(
                 {m: nn.Linear(3 * hidden, hidden) for m in MODALITIES}
             )
-        self.base_gate = nn.Linear(3 * hidden, 3)
+        if self.backbone != "sdt":
+            self.base_gate = nn.Linear(3 * hidden, 3)
         if self.backbone == "sdt":
             self.sdt_branch_gates = nn.ModuleDict(
                 {f"{m}_{n}": nn.Linear(hidden, hidden, bias=False) for m in MODALITIES for n in MODALITIES}
@@ -129,15 +130,18 @@ class ECRA(nn.Module):
             self.psi = nn.Sequential(
                 nn.Linear(self.classes + 15, hidden), nn.ReLU(), nn.LayerNorm(hidden)
             )
-            self.source_gate = nn.Linear(4 * hidden, 4)
-            self.hint_gate = nn.Linear(4, 4, bias=False)
-            self.vad_gate = nn.Linear(7, 4, bias=False)
+            if self.fusion_mode not in ("e2e_gate", "logit_fusion"):
+                self.source_gate = nn.Linear(4 * hidden, 4)
+                self.hint_gate = nn.Linear(4, 4, bias=False)
+                self.vad_gate = nn.Linear(7, 4, bias=False)
             self.theta_rho = nn.Parameter(torch.zeros(4))
             init = config["residual_init"]
-            self.theta_eta = nn.Parameter(torch.tensor(math.log(init / (1 - init))))
-            self.step_gate = nn.Linear(2, 1)
-            nn.init.zeros_(self.step_gate.weight)
-            nn.init.zeros_(self.step_gate.bias)
+            if self.fusion_mode not in ("e2e_gate", "e2e_eta_gate", "logit_fusion"):
+                self.theta_eta = nn.Parameter(torch.tensor(math.log(init / (1 - init))))
+                if self.fusion_mode != "trust_mlp":
+                    self.step_gate = nn.Linear(2, 1)
+                    nn.init.zeros_(self.step_gate.weight)
+                    nn.init.zeros_(self.step_gate.bias)
             if self.fusion_mode in ("e2e_gate", "e2e_eta_gate"):
                 gate_in = 2 * hidden + (self.classes + 15 if self.e2e_use_cache_fields else 12)
                 self.e2e_eta_mlp = nn.Sequential(
@@ -169,10 +173,11 @@ class ECRA(nn.Module):
             self.input_dropout,
             self.position,
             self.speaker,
-            self.base_gate,
             self.branch_heads,
             self.classifier,
         ]
+        if hasattr(self, "base_gate"):
+            modules.append(self.base_gate)
         if hasattr(self, "branches"):
             modules.extend([self.branches, self.reductions])
         if hasattr(self, "sdt_branch_gates"):
@@ -422,13 +427,7 @@ class ECRA(nn.Module):
             dim=-1,
         )
         h_c = self.psi(cognitive_in)
-        o = self.source_gate(torch.cat(states + [h_c], dim=-1))
-        b = self.hint_gate(
-            torch.cat([hints_feat, tau.unsqueeze(-1)], dim=-1)
-        ) + self.vad_gate(torch.cat([appraisal_feat, cues_feat], dim=-1))
-        blocked = torch.zeros_like(o, dtype=torch.bool)
-        blocked[..., 3] = ~admitted
-        beta = torch.softmax((o + b).masked_fill(blocked, -math.inf), dim=-1)
+        beta = None
         if self.fusion_mode == "e2e_gate":
             proposal_features = [h_base, h_c]
             if self.e2e_use_cache_fields:
@@ -436,6 +435,13 @@ class ECRA(nn.Module):
             delta = torch.tanh(self.e2e_delta(torch.cat(proposal_features, dim=-1)))
             h_rel = h_base + delta
         else:
+            o = self.source_gate(torch.cat(states + [h_c], dim=-1))
+            b = self.hint_gate(
+                torch.cat([hints_feat, tau.unsqueeze(-1)], dim=-1)
+            ) + self.vad_gate(torch.cat([appraisal_feat, cues_feat], dim=-1))
+            blocked = torch.zeros_like(o, dtype=torch.bool)
+            blocked[..., 3] = ~admitted
+            beta = torch.softmax((o + b).masked_fill(blocked, -math.inf), dim=-1)
             h_rel = (
                 beta[..., :3].unsqueeze(-1) * stacked
             ).sum(dim=-2) + beta[..., 3:] * h_c
@@ -511,13 +517,12 @@ class ECRA(nn.Module):
             logits = torch.where(admitted.unsqueeze(-1), fused, eff_base_logits)
         else:
             logits = torch.where(admitted.unsqueeze(-1), rel_logits, eff_base_logits)
-        return dict(
+        result = dict(
             logits=logits,
             rel_logits=rel_logits,
             h_final=h_final,
             h_rel=h_rel,
             delta=delta,
-            beta=beta,
             eta=eta,
             xi=xi,
             tau=tau,
@@ -528,6 +533,9 @@ class ECRA(nn.Module):
             llm_label=llm_label,
             fields=fields_eff,
         )
+        if beta is not None:
+            result["beta"] = beta
+        return result
 
     def forward(self, batch, replay_admission=False):
         states, stacked, mu, h_base, aux = self.encode_with_aux(batch)

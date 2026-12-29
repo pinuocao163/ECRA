@@ -1165,8 +1165,10 @@ class PaperStrictAlignment(unittest.TestCase):
         self.assertEqual(by_emotion["happy"]["repairs_given_up_per_run"], 1)
         self.assertEqual(by_emotion["neutral"]["harms_avoided_per_run"], 1)
         self.assertIsNone(by_emotion["neutral"]["confusable_partner"])
-        self.assertEqual(result["all_emotions"], dict(repairs_given_up_per_run=1, harms_avoided_per_run=2,
-                                                      harms_to_partner_per_run=1))
+        self.assertEqual(result["all_emotions"], dict(
+            repairs_given_up_per_run=1, harms_avoided_per_run=2, harms_to_partner_per_run=1,
+            n_emotions=3, n_emotions_improved=2, n_emotions_declined=1,
+        ))
         self.assertEqual(result["partner_flip_chance"], dict(
             all_harms=dict(observed_pct=50.0, uniform_chance_pct=25.0, class_prior_chance_pct=12.5),
             harms_with_partner=dict(observed_pct=100.0, uniform_chance_pct=50.0, class_prior_chance_pct=25.0),
@@ -1959,12 +1961,12 @@ class PaperStrictAlignment(unittest.TestCase):
     def test_predict_share_from_llm_accuracy_matches_table2(self):
         from ecra.consensus import predict_share_from_llm_accuracy
 
-        iem = predict_share_from_llm_accuracy([78.4, 79.9, 82.1, 86.4], 75.8, 61.0)
-        for got, exp in zip(iem["predicted_shares_pct"], [64.4, 66.5, 69.6, 76.0]):
+        iem = predict_share_from_llm_accuracy([78.4, 79.9, 82.1, 86.4], 75.8, 60.9)
+        for got, exp in zip(iem["predicted_shares_pct"], [64.3, 66.4, 69.5, 75.9]):
             self.assertAlmostEqual(got, exp, delta=0.1)
 
-        meld = predict_share_from_llm_accuracy([78.1, 79.8, 81.8, 85.6], 76.2, 58.7)
-        for got, exp in zip(meld["predicted_shares_pct"], [61.3, 63.7, 66.6, 72.5]):
+        meld = predict_share_from_llm_accuracy([78.1, 79.8, 81.8, 85.6], 76.2, 58.6)
+        for got, exp in zip(meld["predicted_shares_pct"], [61.2, 63.6, 66.5, 72.4]):
             self.assertAlmostEqual(got, exp, delta=0.1)
 
     def test_joint_degradation_sweep_and_10_draws(self):
@@ -2002,6 +2004,31 @@ class PaperStrictAlignment(unittest.TestCase):
                 "val_pred_delta_acc",
             ):
                 self.assertIn(key, lvl)
+
+    def test_combined_degradation_report_excludes_clean_levels(self):
+        from ecra.cli import combine_degradation_reports
+
+        def sweep(corpus, mode):
+            levels = [
+                dict(level=f"L{i}", noise_scale=noise, corruption_rate=rate,
+                     val_pred_delta_acc=-0.08 if (corpus, mode, i) ==
+                     ("IEMOCAP", "checkpoint_full", 3) else 0.12, obs_delta_acc=0.10)
+                for i, (noise, rate) in enumerate(zip([0, .5, 1, 1.5, 2], [0, .1, .2, .35, .5]), 1)
+            ]
+            return dict(dataset=corpus, recompute_mode=mode, seeds=[42, 43],
+                        perturbation_seeds=list(range(2026, 2036)), levels=levels,
+                        corruption_target="non_gold", val_ceiling_pct=88.2, p_cross_pct=81.1)
+
+        inputs = {corpus: [sweep(corpus, mode) for mode in ("logit_gate_only", "checkpoint_full")]
+                  for corpus in ("IEMOCAP", "MELD")}
+        report = combine_degradation_reports(inputs)
+        self.assertEqual(report["n_conditions"], 16)
+        self.assertEqual(report["n_sign_correct"], 15)
+        errors = [row for row in report["conditions"] if row["sign_correct"] is False]
+        self.assertEqual([(row["level"], row["wrong_choice_cost_acc_pp"]) for row in errors], [("L3", 0.1)])
+        inputs["MELD"][1]["corruption_target"] = "non_cached"
+        with self.assertRaises(ValueError):
+            combine_degradation_reports(inputs)
 
     def test_fixed_layer_cache_only_sweep_preserves_fused_predictions(self):
         from ecra.consensus import odds_and_lambda, recognizer_degradation_sweep
@@ -2226,10 +2253,10 @@ class PaperStrictAlignment(unittest.TestCase):
         )
         from ecra.engine import evaluate_appraisal_hint_permutation
 
-        # 1. Appendix C exact validation check error probabilities (IEMOCAP/MELD/M3ED)
-        self.assertAlmostEqual(100 * validation_check_error_bound(4, 9.2 / 11.0)["exact_prob"], 12.8, delta=0.1)
-        self.assertAlmostEqual(100 * validation_check_error_bound(6, 11.6 / 13.0)["exact_prob"], 1.9, delta=0.1)
-        self.assertAlmostEqual(100 * validation_check_error_bound(13, 17.6 / 20.8)["exact_prob"], 0.15, delta=0.01)
+        # 1. Appendix C exact validation check error probabilities using pooled validation ratios (Table 11: 16/19, 28/32, 57/67 -> 12.0/2.9/0.1%)
+        self.assertAlmostEqual(100 * validation_check_error_bound(4, 16 / 19)["exact_prob"], 12.0, delta=0.05)
+        self.assertAlmostEqual(100 * validation_check_error_bound(6, 28 / 32)["exact_prob"], 2.9, delta=0.05)
+        self.assertAlmostEqual(100 * validation_check_error_bound(13, 57 / 67)["exact_prob"], 0.12, delta=0.02)
 
         # 2. Filter replay exposes repair-kept, harm-avoided, and admitted-at-risk shares by group
         r1 = self._make_rich_rows(60, seed=91)
@@ -2265,8 +2292,9 @@ class PaperStrictAlignment(unittest.TestCase):
         self.assertIn("q1_q2_share_of_agree_net_loss_pct", pmq)
         self.assertIn("q1_q2_share_of_disagree_net_gain_pct", pmq)
 
-        # 5. command_replay exposes Table 13 skip_minus_full_gate, Appendix D skip_minus_gamma_threshold,
-        #    and all pooled diagnostic summaries; command_sweep exposes sign_correct & wrong_sign_levels
+        # 5. command_replay exposes Table 14 skip_minus_full_gate, Appendix D skip_minus_gamma_threshold,
+        #    Table 16 per-emotion CIs, validation-only theta_val, and all pooled diagnostic summaries;
+        #    command_sweep exposes sign_correct, wrong_sign_levels, and max_validation_policy_risk
         cfg = small_config()
         va1 = self._make_rich_rows(40, seed=93)
         va2 = self._make_rich_rows(40, seed=94)
@@ -2839,6 +2867,288 @@ class PaperStrictAlignment(unittest.TestCase):
         self.assertTrue(
             torch.allclose(out_lf["eta"][out_lf["admitted"]], torch.full_like(out_lf["eta"][out_lf["admitted"]], 0.4))
         )
+
+    def test_strict_paper_alignment_fixes(self):
+        import argparse
+        import tempfile
+        from unittest.mock import patch
+
+        from ecra.cli import command_replay, command_sweep
+        from ecra.consensus import (
+            agreement_skipping_by_emotion,
+            pooled_margin_quartile_analysis,
+        )
+        from ecra.engine import evaluate_checkpoint_degradation_sweep
+        from ecra.generation import append_label_to_acs_text, generate_mkfm_labels
+
+        # 1. Table 16: per-emotion paired cluster-bootstrap 95% CIs
+        r1 = self._make_rich_rows(60, seed=101)
+        r2 = self._make_rich_rows(60, seed=102)
+        by_em = agreement_skipping_by_emotion(
+            [r1, r2], ["c0", "c1", "c2", "c3"], [(0, 1), (2, 3)],
+            cluster_key="vid", draws=100, seed=42,
+        )
+        for lbl in ("c0", "c1", "c2", "c3"):
+            ci = by_em["emotions"][lbl]["delta_f1_ci95"]
+            self.assertEqual(len(ci), 2)
+            self.assertLessEqual(ci[0], ci[1])
+            self.assertIn("ci_excludes_zero", by_em["emotions"][lbl])
+
+        # 2. Table 13: margin quartiles expose total_count_per_run and share_of_admitted_pct
+        cuts = [np.quantile([r["reference_margin"] for r in r1], [0.25, 0.50, 0.75]).tolist()] * 2
+        pmq = pooled_margin_quartile_analysis([r1, r2], cuts, draws=50, seed=42, min_cell=1)
+        self.assertAlmostEqual(sum(q["share_of_admitted_pct"] for q in pmq["quartiles"]), 100.0, places=6)
+        for q in pmq["quartiles"]:
+            self.assertAlmostEqual(
+                q["total_count_per_run"], q["agree_count_per_run"] + q["disagree_count_per_run"], places=6
+            )
+
+        # 3. Appendix C: command_replay validation_check_error uses pooled validation ratio only (no test leakage)
+        cfg = small_config()
+        va1 = self._make_rich_rows(40, seed=103)
+        va2 = self._make_rich_rows(40, seed=104)
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            for sd, tr_r, va_r, te_r in ((42, r1, va1, r1), (43, r2, va2, r2)):
+                d = work / "runs" / str(sd)
+                d.mkdir(parents=True)
+                (d / "oof_predictions.jsonl").write_text("".join(json.dumps(x) + "\n" for x in tr_r), encoding="utf-8")
+                (d / "val_predictions.jsonl").write_text("".join(json.dumps(x) + "\n" for x in va_r), encoding="utf-8")
+                (d / "test_predictions.jsonl").write_text("".join(json.dumps(x) + "\n" for x in te_r), encoding="utf-8")
+            args_rep = argparse.Namespace(work=directory, name="runs", base_only=False, cluster_key="vid", bootstrap_draws=50)
+            command_replay(args_rep, cfg)
+            agg1 = json.loads((work / "runs" / "replay_aggregate.json").read_text(encoding="utf-8"))
+            self.assertIn("theta_val", agg1["validation_check_error"])
+            self.assertNotIn("theta_test", agg1["validation_check_error"])
+            self.assertIn("delta_f1_ci95", agg1["agreement_skipping_by_emotion"]["emotions"]["happy"])
+            for lvl in ("a", "b", "b+", "c", "full"):
+                self.assertIn("gain_capture_pct", agg1["policy_means"]["learned_gates"][lvl])
+
+            # Flip test labels and verify validation_check_error is invariant
+            for sd, te_r in ((42, r1), (43, r2)):
+                flipped = [dict(r, label=(r["label"] + 1) % 4) for r in te_r]
+                (work / "runs" / str(sd) / "test_predictions.jsonl").write_text(
+                    "".join(json.dumps(x) + "\n" for x in flipped), encoding="utf-8"
+                )
+            command_replay(args_rep, cfg)
+            agg2 = json.loads((work / "runs" / "replay_aggregate.json").read_text(encoding="utf-8"))
+            self.assertEqual(agg1["validation_check_error"], agg2["validation_check_error"])
+
+        # 4. Appendix C & Table 12: checkpoint layer-rerun sweep returns validation_draws and validation_policy_risk
+        lengths = {f"d{i}": 5 for i in range(4)}
+        features = synthetic_features(lengths)
+        cache = {
+            vid: dict(
+                cognitive=synthetic_batch(cfg, lengths=(n,), admitted=True, seed=int(vid[1:]))["cognitive"][0],
+                valid=torch.ones(n),
+            )
+            for vid, n in lengths.items()
+        }
+        model = ECRA(cfg).eval()
+        retrieved = {
+            (vid, t): [(int(features["labels"][vid][t]) + 1) % 6] * 3 + [(int(features["labels"][vid][t]) + 2) % 6] * 2
+            for vid, n in lengths.items()
+            for t in range(n)
+        }
+        val_ag = dict(count=10.0, repairs=1.0, harms=3.0, ref_acc=90.0, repair_rate=20.0, harm_rate=3.0, ceiling=86.95)
+        sw_ckpt, _ = evaluate_checkpoint_degradation_sweep(
+            model, features, ["d2", "d3"], val_ag, cfg, cache, "cpu",
+            val_vids=["d0", "d1"], noise_scales=(0.0, 1.0), corruption_rates=(0.0, 0.2),
+            perturbation_seeds=(2026,), retrieved_labels=retrieved,
+            return_draw_predictions=True, return_validation_draws=True,
+        )
+        self.assertIn("validation_draws", sw_ckpt)
+        self.assertEqual(set(sw_ckpt["validation_draws"].keys()), {"L1", "L2"})
+
+        # 5. SDT has no dead base_gate parameter and e2e_gate defaults e2e_use_cache_fields=True
+        sdt_model = ECRA(dict(cfg, backbone="sdt")).train()
+        self.assertFalse(hasattr(sdt_model, "base_gate"))
+        e2e_cfg = dict(cfg, fusion_mode="e2e_gate")
+        e2e_cfg.pop("e2e_use_cache_fields", None)
+        self.assertTrue(ECRA(e2e_cfg).e2e_use_cache_fields)
+
+        # 6. Appendix E: MKFM 'Label in the text' appends exact sentence
+        self.assertEqual(
+            append_label_to_acs_text("They got good news.", "happy"),
+            "They got good news. The speaker's emotion is happy.",
+        )
+        example = dict(context="A: Hi", utterance="Great!", acs_text="They got good news.",
+                       vid="d", label=0, reference_prediction=1, prediction=2)
+        with patch("ecra.generation.load_generator", return_value=(None, None)), patch(
+            "ecra.generation.respond", return_value=(['{"label": "happy", "confidence": 0.9}'], [False]),
+        ):
+            annotated = generate_mkfm_labels([example], cfg, "cpu", append_label_to_acs=True)
+        self.assertEqual(
+            annotated[0]["acs_text_with_label"],
+            "They got good news. The speaker's emotion is happy.",
+        )
+
+    def test_final_paper_code_consistency(self):
+        import argparse
+        import tempfile
+        from unittest.mock import MagicMock
+
+        from ecra.cache import fit_field_defaults
+        from ecra.cli import command_eval_external, command_replay
+        from ecra.consensus import (
+            _gate_features,
+            _router_features,
+            agreement_skipping_by_emotion,
+            alternative_filters_replay,
+            evaluate_external_predictions,
+            fusion_output_outcomes,
+            margin_quartile_analysis,
+            paired_multiseed_cluster_bootstrap_metric_diff,
+            pooled_margin_quartile_analysis,
+            validation_check_error_bound,
+            validation_policy_risk,
+        )
+        from ecra.generation import respond
+
+        cfg = small_config()
+
+        # 1. e2e_gate has no unused beta/source_gate/L_rel, while keeping L_llm and L_aff
+        e2e_cfg = dict(cfg, fusion_mode="e2e_gate")
+        e2e_model = ECRA(e2e_cfg).train()
+        self.assertFalse(hasattr(e2e_model, "source_gate"))
+        self.assertFalse(hasattr(e2e_model, "hint_gate"))
+        self.assertFalse(hasattr(e2e_model, "vad_gate"))
+        batch = synthetic_batch(e2e_cfg, admitted=True, seed=7)
+        confusable = confusable_matrix([[0, 4]], e2e_model.classes, "cpu")
+        out = e2e_model(batch)
+        self.assertNotIn("beta", out)
+        loss, parts = total_loss(out, batch, e2e_cfg, confusable)
+        self.assertNotIn("rel", parts)
+        self.assertIn("llm", parts)
+        self.assertIn("aff", parts)
+        self.assertTrue(torch.isfinite(loss))
+        loss.backward()
+
+        # 2. Appendix F fit_field_defaults clamps fallback certainty to [0, 1]
+        clamped = fit_field_defaults([], LABEL_NAMES, clamp_certainty=True)
+        for lbl in LABEL_NAMES:
+            self.assertGreaterEqual(clamped[lbl][0][3], 0.0)
+            self.assertLessEqual(clamped[lbl][0][3], 1.0)
+        legacy = fit_field_defaults([], LABEL_NAMES, clamp_certainty=False)
+        self.assertLess(legacy["angry"][0][3], 0.0)
+
+        # 3. generation.respond passes temperature=None under greedy decoding
+        fake_tok = MagicMock()
+        fake_tok.pad_token_id = 0
+        fake_tok.eos_token_id = 1
+        fake_tok.apply_chat_template.return_value = "chat"
+        fake_tok.return_value = MagicMock(
+            to=lambda dev: {"input_ids": torch.tensor([[1, 2]])}
+        )
+        fake_tok.batch_decode.return_value = ['{"label": "happy"}']
+        fake_model = MagicMock()
+        fake_model.generate.return_value = torch.tensor([[1, 2, 3, 1]])
+        respond(fake_tok, fake_model, [dict(messages=[])], cfg, "cpu", do_sample=False, temperature=0.0)
+        self.assertIsNone(fake_model.generate.call_args.kwargs["temperature"])
+        respond(fake_tok, fake_model, [dict(messages=[])], cfg, "cpu", do_sample=True, temperature=0.7, top_p=0.95)
+        self.assertEqual(fake_model.generate.call_args.kwargs["temperature"], 0.7)
+
+        # 4. Exact binomial model for theta <= 0.5 and exact_prob_pct
+        b_half = validation_check_error_bound(4, 0.5)
+        self.assertAlmostEqual(b_half["exact_prob"], 11.0 / 16.0, places=9)
+        self.assertAlmostEqual(b_half["exact_prob_pct"], 100.0 * 11.0 / 16.0, places=9)
+        self.assertEqual(b_half["hoeffding_bound"], 1.0)
+
+        # 5. agreement_skipping_by_emotion emits summary counts and validates cluster_key
+        r1 = self._make_rich_rows(60, seed=111)
+        r2 = self._make_rich_rows(60, seed=112)
+        by_em = agreement_skipping_by_emotion(
+            [r1, r2], ["c0", "c1", "c2", "c3"], [(0, 1), (2, 3)],
+            cluster_key="vid", draws=50, seed=42,
+        )
+        ae = by_em["all_emotions"]
+        self.assertEqual(ae["n_emotions"], 4)
+        self.assertIn("n_emotions_improved", ae)
+        self.assertIn("n_emotions_significant", ae)
+        no_series = [{k: v for k, v in r.items() if k != "series"} for r in r1]
+        with self.assertRaises(ValueError):
+            agreement_skipping_by_emotion(
+                [no_series], ["c0", "c1", "c2", "c3"], [(0, 1)], cluster_key="series", draws=20
+            )
+        with self.assertRaises(ValueError):
+            paired_multiseed_cluster_bootstrap_metric_diff(
+                [no_series], [[r["prediction"] for r in no_series]], cluster_key="series", n_draws=20
+            )
+        with self.assertRaises(ValueError):
+            paired_multiseed_cluster_bootstrap_metric_diff(
+                [r1], [[r["prediction"] for r in r1[:-1]]], cluster_key="vid", n_draws=20
+            )
+
+        # 6. _gate_features / _router_features derive agreement when key is omitted
+        stripped = [{k: v for k, v in r.items() if k != "agreement"} for r in r1]
+        self.assertTrue(np.allclose(_gate_features(stripped, level="c"), _gate_features(r1, level="c")))
+        self.assertTrue(np.allclose(_router_features(stripped, feature_set="full"), _router_features(r1, feature_set="full")))
+
+        # 7. Margin quartiles & fusion_output_outcomes & alternative_filters_replay derived fields
+        cuts = [np.quantile([r["reference_margin"] for r in r1], [0.25, 0.50, 0.75]).tolist()] * 2
+        mq_single = margin_quartile_analysis(r1, cutpoints=cuts[0], min_cell=1)
+        self.assertAlmostEqual(sum(q["share_of_admitted_pct"] for q in mq_single["quartiles"]), 100.0, places=6)
+        pmq = pooled_margin_quartile_analysis([r1, r2], cuts, draws=50, seed=42, min_cell=1)
+        self.assertIn("standardized_joint_share_of_unstandardized_pct", pmq)
+        fo = fusion_output_outcomes([r1, r2])
+        self.assertIn("agree_share_of_neither_label_net_loss_pct", fo)
+        af = alternative_filters_replay([r1, r2], draws=50, seed=42, step_permutations=5)
+        self.assertIn("share_minus_none_pp", af["ecra"])
+
+        # 8. validation_policy_risk emits wrong_choice_wf1_pct; evaluate_external_predictions emits SDs
+        vpr = validation_policy_risk([r1, r2], [None, None], 0.4, cluster_key="vid", draws=50, test_delta_wf1=0.4)
+        for pol_name in ("forecast", "direct_acc", "direct_wf1"):
+            self.assertIn("wrong_choice_wf1_pct", vpr[pol_name])
+        ext = evaluate_external_predictions([r1, r2], cluster_key="vid", n_draws=50, seed=42)
+        self.assertIn("default_wf1_sd", ext)
+        self.assertIn("skip_wf1_sd", ext)
+
+        # 9. command_replay computes router retention from unrounded 5-seed means & eval-external honors --output
+        va1 = self._make_rich_rows(40, seed=113)
+        va2 = self._make_rich_rows(40, seed=114)
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            for sd, tr_r, va_r, te_r in ((42, r1, va1, r1), (43, r2, va2, r2)):
+                d = work / "runs" / str(sd)
+                d.mkdir(parents=True)
+                (d / "oof_predictions.jsonl").write_text("".join(json.dumps(x) + "\n" for x in tr_r), encoding="utf-8")
+                (d / "val_predictions.jsonl").write_text("".join(json.dumps(x) + "\n" for x in va_r), encoding="utf-8")
+                (d / "test_predictions.jsonl").write_text("".join(json.dumps(x) + "\n" for x in te_r), encoding="utf-8")
+            command_replay(
+                argparse.Namespace(work=directory, name="runs", base_only=False, cluster_key="vid", bootstrap_draws=50),
+                cfg,
+            )
+            agg = json.loads((work / "runs" / "replay_aggregate.json").read_text(encoding="utf-8"))
+            pm = agg["policy_means"]
+            ref_m = pm["reference_only"]["weighted_f1"]
+            ecra_m = pm["default_ecra"]["weighted_f1"]
+            skip_m = pm["skip_agreements"]["weighted_f1"]
+            if abs(ecra_m - ref_m) > 1e-12:
+                self.assertAlmostEqual(
+                    pm["skip_agreements"]["skip_gain_share_of_fusion_gain_pct"],
+                    100.0 * (skip_m - ecra_m) / (ecra_m - ref_m),
+                    places=9,
+                )
+            if abs(skip_m - ref_m) > 1e-12:
+                mlp_full = pm["two_label_routers"]["mlp_full"]
+                self.assertAlmostEqual(
+                    mlp_full["retention_pct"],
+                    100.0 * (mlp_full["weighted_f1"] - ref_m) / (skip_m - ref_m),
+                    places=9,
+                )
+            self.assertIn("mean_gamma_agree", agg["conditional_calibration_mean"])
+            self.assertIn("mean_gamma_disagree", agg["conditional_calibration_mean"])
+
+            custom_ext = work / "custom_ext.json"
+            command_eval_external(
+                argparse.Namespace(
+                    work=directory, name="runs", base_only=False, cluster_key="vid",
+                    bootstrap_draws=50, filter_score_key=None, filter_coverage=0.40,
+                    output=str(custom_ext),
+                ),
+                cfg,
+            )
+            self.assertTrue(custom_ext.exists())
 
 
 if __name__ == "__main__":

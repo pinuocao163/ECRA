@@ -148,29 +148,27 @@ def total_loss(out, batch, config, confusable, class_vad_prototypes=None):
     llm = prior_alignment_loss(out, mask)
     parts["llm"] = llm
     loss = loss + config["lambda_llm"] * llm
-    if "beta" not in out:
-        return loss, parts
     use_vad_hints = config.get("use_vad_hints", True)
-    rel = source_weight_loss(out, mask, use_vad_hints=use_vad_hints)
-    selected = mask & out["admitted"]
-    if not use_vad_hints and class_vad_prototypes is not None:
-        vad = class_vad_prototypes.to(out["h_final"].device)[batch["label"][selected]]
-    else:
-        vad = out["fields"]["appraisal"][selected][..., :3]
-    aff = affective_geometry_loss(
-        out["h_final"][selected],
-        vad,
-        batch["label"][selected],
-        confusable,
-        config["aff_temperature"],
-        config["aff_margin"],
-    )
-    parts.update(rel=rel, aff=aff)
-    loss = (
-        loss
-        + config["lambda_rel"] * rel
-        + config["lambda_aff"] * aff
-    )
+    if "beta" in out:
+        rel = source_weight_loss(out, mask, use_vad_hints=use_vad_hints)
+        parts["rel"] = rel
+        loss = loss + config["lambda_rel"] * rel
+    if config.get("fusion_mode", "ecra") != "logit_fusion":
+        selected = mask & out["admitted"]
+        if not use_vad_hints and class_vad_prototypes is not None:
+            vad = class_vad_prototypes.to(out["h_final"].device)[batch["label"][selected]]
+        else:
+            vad = out["fields"]["appraisal"][selected][..., :3]
+        aff = affective_geometry_loss(
+            out["h_final"][selected],
+            vad,
+            batch["label"][selected],
+            confusable,
+            config["aff_temperature"],
+            config["aff_margin"],
+        )
+        parts["aff"] = aff
+        loss = loss + config["lambda_aff"] * aff
     if config.get("lambda_con", 0.0) > 0.0:
         pick = mask & out["admitted"] & out["agreement"]
         kl = F.kl_div(

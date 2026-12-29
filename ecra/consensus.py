@@ -306,6 +306,8 @@ def label_conflict_oracle(agree_repairs, agree_harms, disagree_harms):
 
 def fusion_output_outcomes(runs):
     """Count repairs and harms by output label and agreement on admitted changes."""
+    if not runs:
+        raise ValueError("runs must be non-empty")
     groups = {
         output: {group: dict(repairs=0, harms=0) for group in ("agree", "disagree")}
         for output in ("llm_label", "neither_label")
@@ -332,21 +334,40 @@ def fusion_output_outcomes(runs):
         results[output] = dict(
             agree=per_run(counts["agree"]), disagree=per_run(counts["disagree"]), all=per_run(total)
         )
+    neither_all_net = results["neither_label"]["all"]["net"]
+    neither_agree_net = results["neither_label"]["agree"]["net"]
+    results["agree_share_of_neither_label_net_loss_pct"] = (
+        float(100.0 * (-neither_agree_net) / (-neither_all_net))
+        if neither_all_net < 0.0
+        else None
+    )
     return results
 
 
-def agreement_skipping_by_emotion(runs, labels, confusable_pairs):
-    """Table 15 attributes reverted repairs and harms to the gold emotion."""
+def agreement_skipping_by_emotion(
+    runs, labels, confusable_pairs, cluster_key=None, draws=10000, alpha=0.05, seed=42
+):
+    """Table 16 attributes reverted repairs, harms, and paired class F1 CIs to gold emotion."""
+    if not runs or not any(runs):
+        raise ValueError("runs must be non-empty")
     indices = np.arange(len(labels))
-    partners = np.full(len(labels), -1, dtype=int)
-    test_label_counts = np.zeros(len(labels), dtype=np.int64)
+    n_classes = len(labels)
+    partners = np.full(n_classes, -1, dtype=int)
+    test_label_counts = np.zeros(n_classes, dtype=np.int64)
     for a, b in confusable_pairs:
         partners[a], partners[b] = b, a
-    counts = np.zeros((3, len(labels)))
+    counts = np.zeros((3, n_classes))
     f1_changes = []
+    can_bootstrap = cluster_key is not None and draws > 0
+    if can_bootstrap:
+        validate_cluster_ids(runs, cluster_key)
+        uniq = sorted({str(r[cluster_key]) for rows in runs for r in rows})
+        n_c = len(uniq)
+        pos = {c: i for i, c in enumerate(uniq)}
+        seed_tabs = []
     for rows in runs:
         gold = np.asarray([row["label"] for row in rows], dtype=int)
-        test_label_counts += np.bincount(gold, minlength=len(labels))
+        test_label_counts += np.bincount(gold, minlength=n_classes)
         base = np.asarray([row["reference_prediction"] for row in rows])
         fused = np.asarray([row["prediction"] for row in rows])
         agreement = np.asarray([
@@ -357,12 +378,47 @@ def agreement_skipping_by_emotion(runs, labels, confusable_pairs):
         harms = agreement & (base == gold) & (fused != gold)
         partner_harms = harms & (fused == partners[gold])
         for counter, mask in zip(counts, (repairs, harms, partner_harms)):
-            counter += np.bincount(gold[mask], minlength=len(labels))
+            counter += np.bincount(gold[mask], minlength=n_classes)
         skipped = np.where(agreement, base, fused)
         f1_changes.append(100 * (
             f1_score(gold, skipped, labels=indices, average=None, zero_division=0)
             - f1_score(gold, fused, labels=indices, average=None, zero_division=0)
         ))
+        if can_bootstrap:
+            c_idx = np.asarray([pos[str(r[cluster_key])] for r in rows], dtype=np.int64)
+
+            def _cls_tab(preds):
+                tp = np.zeros((n_c, n_classes), dtype=np.float64)
+                fp = np.zeros((n_c, n_classes), dtype=np.float64)
+                fn = np.zeros((n_c, n_classes), dtype=np.float64)
+                for k in range(n_classes):
+                    yk, pk = (gold == k), (preds == k)
+                    np.add.at(tp[:, k], c_idx, (yk & pk).astype(np.float64))
+                    np.add.at(fp[:, k], c_idx, (~yk & pk).astype(np.float64))
+                    np.add.at(fn[:, k], c_idx, (yk & ~pk).astype(np.float64))
+                return tp, fp, fn
+
+            seed_tabs.append((_cls_tab(skipped), _cls_tab(fused)))
+
+    delta_f1_cis = None
+    if can_bootstrap and seed_tabs:
+        weights = np.random.default_rng(seed).multinomial(
+            n_c, np.full(n_c, 1.0 / n_c), size=draws
+        ).astype(np.float64)
+        diffs = np.zeros((draws, n_classes), dtype=np.float64)
+        for sa, sb in seed_tabs:
+            tp_a, fp_a, fn_a = (weights @ x for x in sa)
+            tp_b, fp_b, fn_b = (weights @ x for x in sb)
+            den_a = 2.0 * tp_a + fp_a + fn_a
+            den_b = 2.0 * tp_b + fp_b + fn_b
+            f1_a = np.where(den_a > 0, 100.0 * 2.0 * tp_a / np.maximum(den_a, 1e-12), 0.0)
+            f1_b = np.where(den_b > 0, 100.0 * 2.0 * tp_b / np.maximum(den_b, 1e-12), 0.0)
+            diffs += f1_a - f1_b
+        diffs /= len(seed_tabs)
+        lo = np.percentile(diffs, 100.0 * alpha / 2.0, axis=0)
+        hi = np.percentile(diffs, 100.0 * (1.0 - alpha / 2.0), axis=0)
+        delta_f1_cis = [(float(lo[i]), float(hi[i])) for i in range(n_classes)]
+
     repairs, harms, partner_harms = counts / len(runs)
     delta_f1 = np.mean(f1_changes, axis=0)
     has_partner = partners >= 0
@@ -373,7 +429,7 @@ def agreement_skipping_by_emotion(runs, labels, confusable_pairs):
         expected_from_class_priors = float(
             harms[eligible] @ (test_label_counts[partners[eligible]] / other_label_counts)
         )
-    expected_uniform = float(harms[has_partner].sum() / (len(labels) - 1)) if has_partner.any() else 0.0
+    expected_uniform = float(harms[has_partner].sum() / (n_classes - 1)) if has_partner.any() else 0.0
 
     def partner_rates(total):
         return dict(
@@ -384,16 +440,40 @@ def agreement_skipping_by_emotion(runs, labels, confusable_pairs):
             ),
         )
 
+    emotions = {}
+    for i, label in enumerate(labels):
+        entry = dict(
+            repairs_given_up_per_run=float(repairs[i]),
+            harms_avoided_per_run=float(harms[i]),
+            confusable_partner=labels[partners[i]] if partners[i] >= 0 else None,
+            harms_to_partner_per_run=float(partner_harms[i]) if partners[i] >= 0 else None,
+            delta_f1_pp=float(delta_f1[i]),
+        )
+        if delta_f1_cis is not None:
+            ci_lo, ci_hi = delta_f1_cis[i]
+            entry["delta_f1_ci95"] = [ci_lo, ci_hi]
+            entry["ci_excludes_zero"] = bool(ci_lo > 0.0 or ci_hi < 0.0)
+        emotions[label] = entry
+
+    all_emotions = dict(
+        repairs_given_up_per_run=float(repairs.sum()),
+        harms_avoided_per_run=float(harms.sum()),
+        harms_to_partner_per_run=float(partner_harms.sum()),
+        n_emotions=int(n_classes),
+        n_emotions_improved=int(sum(1 for e in emotions.values() if e["delta_f1_pp"] > 0.0)),
+        n_emotions_declined=int(sum(1 for e in emotions.values() if e["delta_f1_pp"] < 0.0)),
+    )
+    if delta_f1_cis is not None:
+        all_emotions["n_emotions_significant"] = int(
+            sum(1 for e in emotions.values() if e.get("ci_excludes_zero"))
+        )
+        all_emotions["n_emotions_significantly_improved"] = int(
+            sum(1 for e in emotions.values() if e["delta_f1_ci95"][0] > 0.0)
+        )
+
     return dict(
-        emotions={
-            label: dict(repairs_given_up_per_run=float(repairs[i]), harms_avoided_per_run=float(harms[i]),
-                        confusable_partner=labels[partners[i]] if partners[i] >= 0 else None,
-                        harms_to_partner_per_run=float(partner_harms[i]) if partners[i] >= 0 else None,
-                        delta_f1_pp=float(delta_f1[i]))
-            for i, label in enumerate(labels)
-        },
-        all_emotions=dict(repairs_given_up_per_run=float(repairs.sum()), harms_avoided_per_run=float(harms.sum()),
-                          harms_to_partner_per_run=float(partner_harms.sum())),
+        emotions=emotions,
+        all_emotions=all_emotions,
         partner_flip_chance=dict(
             all_harms=partner_rates(float(harms.sum())),
             harms_with_partner=partner_rates(float(harms[has_partner].sum())),
@@ -935,7 +1015,7 @@ def alternative_filters_replay(
         if all(
             "base_logits" in r and r["base_logits"] is not None
             and "rel_logits" in r and r["rel_logits"] is not None
-            and "eta" in r
+            and "eta" in r and r["eta"] is not None
             for r in valid_rows
         ):
             eta_all = np.asarray([float(r["eta"]) for r in valid_rows])
@@ -1042,20 +1122,26 @@ def alternative_filters_replay(
     def _eval_filter(mask_key, step=None):
         return _stats_and_gap(mask_key, step=step)[0]
 
+    none_stats = _eval_filter("none")
     ecra_stats, ecra_gap = _stats_and_gap("ecra")
 
+    def _with_lift(entry):
+        if none_stats.get("share_pct") is not None and entry.get("share_pct") is not None:
+            entry = dict(entry, share_minus_none_pp=float(entry["share_pct"] - none_stats["share_pct"]))
+        return entry
+
     out = dict(
-        none=_eval_filter("none"),
-        ecra=ecra_stats,
-        confidence_only=_eval_filter("confidence_only"),
-        support_only=_eval_filter("support_only"),
+        none=none_stats,
+        ecra=_with_lift(ecra_stats),
+        confidence_only=_with_lift(_eval_filter("confidence_only")),
+        support_only=_with_lift(_eval_filter("support_only")),
     )
     if has_sc:
-        out["self_consistency"] = _eval_filter("self_consistency")
+        out["self_consistency"] = _with_lift(_eval_filter("self_consistency"))
     if has_const_step:
         steps_mean = [run["steps"]["mean"] for run in parsed]
         mean_step_stats, mean_step_gap = _stats_and_gap("ecra", step="mean")
-        out["ecra_constant_step"] = mean_step_stats
+        out["ecra_constant_step"] = _with_lift(mean_step_stats)
         out["ecra_constant_step"]["step_per_checkpoint"] = steps_mean
         out["ecra_constant_step"]["mean_step"] = float(np.mean(steps_mean))
         out["learned_minus_mean_step_delta_q_agree"] = dict(
@@ -1063,11 +1149,11 @@ def alternative_filters_replay(
             ci95=_interval(ecra_gap - mean_step_gap),
         )
         for step in ("0.25", "0.50", "0.75"):
-            out[f"ecra_step_{step}"] = dict(step=float(step), **_eval_filter("ecra", step=step))
+            out[f"ecra_step_{step}"] = dict(step=float(step), **_with_lift(_eval_filter("ecra", step=step)))
         if step_permutations:
             for step in ("permuted_across", "permuted_within"):
                 stats, gap = _stats_and_gap("ecra", step=step)
-                out[f"ecra_{step}"] = dict(permutations_per_checkpoint=step_permutations, **stats)
+                out[f"ecra_{step}"] = dict(permutations_per_checkpoint=step_permutations, **_with_lift(stats))
                 out[f"learned_minus_{step}_delta_q_agree"] = dict(
                     estimate=ecra_stats["delta_q_agree"] - stats["delta_q_agree"],
                     ci95=_interval(ecra_gap - gap),
@@ -1125,7 +1211,8 @@ def validation_breakeven_ci(val_runs, cluster_key="vid", draws=10000, seed=42, a
             return 100.0 * r / (r + q)
 
     tot = mat.sum(0)
-    point = float(_p_star(tot))
+    point_raw = float(_p_star(tot))
+    point = point_raw if math.isfinite(point_raw) else None
     weights = np.random.default_rng(seed).multinomial(
         len(clusters), np.full(len(clusters), 1.0 / len(clusters)), size=draws
     ).astype(float)
@@ -1716,16 +1803,22 @@ def weighted_f1_change_terms(labels, before, after, n_classes):
 
 
 def validation_check_error_bound(n, theta):
+    """Exact binomial error probability Pr[Bin(n, theta) <= floor(n/2)] (Appendix C)."""
     n = int(n)
     theta = float(theta)
-    if n <= 0 or theta <= 0.5:
-        return dict(hoeffding_bound=1.0, exact_prob=1.0)
-    hoeffding = math.exp(-2.0 * n * (theta - 0.5) ** 2)
+    if n <= 0:
+        return dict(hoeffding_bound=1.0, exact_prob=1.0, exact_prob_pct=100.0)
+    theta_clamped = min(max(theta, 0.0), 1.0)
     exact = sum(
-        math.comb(n, k) * (theta ** k) * ((1.0 - theta) ** (n - k))
+        math.comb(n, k) * (theta_clamped ** k) * ((1.0 - theta_clamped) ** (n - k))
         for k in range(n // 2 + 1)
     )
-    return dict(hoeffding_bound=float(hoeffding), exact_prob=float(exact))
+    hoeffding = math.exp(-2.0 * n * (theta_clamped - 0.5) ** 2) if theta_clamped > 0.5 else 1.0
+    return dict(
+        hoeffding_bound=float(hoeffding),
+        exact_prob=float(exact),
+        exact_prob_pct=float(100.0 * exact),
+    )
 
 
 def midpoint_decomposition(agree_stats, disagree_stats):
@@ -1887,6 +1980,8 @@ def margin_quartile_analysis(rows, cutpoints=None, min_cell=5):
         q_rows.append(
             dict(
                 quartile=f"Q{q + 1}",
+                total_count=ca + cd,
+                share_of_admitted_pct=float(100.0 * (ca + cd) / float(admitted.sum())) if admitted.any() else 0.0,
                 agree_count=ca,
                 disagree_count=cd,
                 agree_net=na,
@@ -1937,7 +2032,10 @@ def margin_quartile_analysis(rows, cutpoints=None, min_cell=5):
 
 
 def pooled_margin_quartile_analysis(runs, cutpoints, cluster_key="vid", draws=10000, seed=42, min_cell=5):
-    """Compute Figure 3 contrasts with validation cuts and paired cluster resampling."""
+    """Compute Figure 3 and Table 13 quartile counts and contrasts with validation cuts and cluster resampling."""
+    if not runs or len(runs) != len(cutpoints):
+        raise ValueError("runs and cutpoints must be non-empty and match in length")
+    validate_cluster_ids(runs, cluster_key)
     clusters = sorted({str(row[cluster_key]) for rows in runs for row in rows})
     cluster_indices = {key: i for i, key in enumerate(clusters)}
     classes = sorted({row["reference_prediction"] for rows in runs for row in rows})
@@ -2011,6 +2109,12 @@ def pooled_margin_quartile_analysis(runs, cutpoints, cluster_key="vid", draws=10
         cutpoints=cutpoints,
         quartiles=[dict(
             quartile=f"Q{i + 1}",
+            total_count_per_run=float((counts[0, i, 0] + counts[0, i, 1]) / len(runs)),
+            share_of_admitted_pct=(
+                float(100.0 * (counts[0, i, 0] + counts[0, i, 1]) / total_adm_point)
+                if total_adm_point > 0
+                else 0.0
+            ),
             agree_count_per_run=float(counts[0, i, 0] / len(runs)),
             disagree_count_per_run=float(counts[0, i, 1] / len(runs)),
             agree_net_per_run=float(nets[0, i, 0] / len(runs)),
@@ -2025,6 +2129,11 @@ def pooled_margin_quartile_analysis(runs, cutpoints, cluster_key="vid", draws=10
         unstandardized_dis_minus_agree=estimate(unstd_gap),
         standardized_margin=estimate(overall_margin),
         standardized_joint=estimate(overall_joint),
+        standardized_joint_share_of_unstandardized_pct=(
+            float(100.0 * overall_joint[0] / unstd_gap[0])
+            if np.isfinite(overall_joint[0]) and np.isfinite(unstd_gap[0]) and abs(unstd_gap[0]) > 1e-12
+            else None
+        ),
         joint_overlap_pct=joint_overlap_pct,
         q1_q2_share_of_agree_net_loss_pct=q12_ag_loss_share,
         q1_q2_share_of_disagree_net_gain_pct=q12_dis_gain_share,
@@ -2314,7 +2423,15 @@ def _gate_features(rows, level="c", platt_ref=None, platt_llm=None):
     ent = np.asarray([float(r.get("reference_entropy", 0.0)) for r in rows], dtype=np.float64)
     gamma = np.asarray([float(r.get("gamma", 0.0)) for r in rows], dtype=np.float64)
     rho = np.asarray([float(r.get("rho", 0.0)) for r in rows], dtype=np.float64)
-    agree = np.asarray([1.0 if r.get("agreement", False) else 0.0 for r in rows], dtype=np.float64)
+    agree = np.asarray(
+        [
+            1.0
+            if (bool(r["agreement"]) if "agreement" in r else (r.get("reference_prediction") == r.get("llm_label")))
+            else 0.0
+            for r in rows
+        ],
+        dtype=np.float64,
+    )
 
     if level == "a":
         return np.column_stack([margin, max_p, ent])
@@ -2540,7 +2657,15 @@ def _router_features(rows, feature_set="3scalar"):
             llm_p = np.asarray([r["llm_prior"] for r in rows], dtype=np.float64)
         else:
             llm_p = np.exp(_llm_log_prior(rows, n_c))
-        agree = np.asarray([1.0 if r.get("agreement", False) else 0.0 for r in rows], dtype=np.float64)
+        agree = np.asarray(
+            [
+                1.0
+                if (bool(r["agreement"]) if "agreement" in r else (r.get("reference_prediction") == r.get("llm_label")))
+                else 0.0
+                for r in rows
+            ],
+            dtype=np.float64,
+        )
         tau = np.asarray([float(r.get("tau", 0.0)) for r in rows], dtype=np.float64)
         appraisal = np.asarray(
             [r.get("appraisal", [0.0, 0.0, 0.0, 0.0]) for r in rows], dtype=np.float64
@@ -2759,6 +2884,9 @@ def matched_rate_disagreement_adoption(val_rows, test_rows, return_predictions=F
         prec = float(100.0 * (l_te[adopt] == y_te[adopt]).mean()) if adopt.any() else 0.0
         entry = dict(
             threshold=thr,
+            disagree_count=int(dis_te.sum()),
+            adopt_count=int(adopt.sum()),
+            adopt_correct=int((l_te[adopt] == y_te[adopt]).sum()) if adopt.any() else 0,
             adopt_rate_pct=float(100.0 * adopt.sum() / max(dis_te.sum(), 1)),
             precision_pct=prec,
             weighted_f1=_wf1(y_te, preds),
@@ -2772,6 +2900,9 @@ def matched_rate_disagreement_adoption(val_rows, test_rows, return_predictions=F
     ecra_prec = float(100.0 * (l_te[ecra_adopt] == y_te[ecra_adopt]).mean()) if ecra_adopt.any() else 0.0
     return dict(
         ecra_dis=dict(
+            disagree_count=int(dis_te.sum()),
+            adopt_count=int(ecra_adopt.sum()),
+            adopt_correct=int((l_te[ecra_adopt] == y_te[ecra_adopt]).sum()) if ecra_adopt.any() else 0,
             adopt_rate_pct=100.0 * target_rate,
             precision_pct=ecra_prec,
             weighted_f1=_wf1(y_te, np.where(dis_te, f_te, b_te)),
@@ -3171,7 +3302,7 @@ def recognizer_degradation_sweep(
                 )["pred_delta_acc"]
                 level_entry.update(p_val=100.0 * p_val, val_pred_delta_acc=forecast)
                 val_errors.append(abs(forecast - mean_obs_dacc))
-                val_sign_ok += int((forecast >= 0) == (mean_obs_dacc >= 0))
+                val_sign_ok += int((forecast > 1e-12) == (mean_obs_dacc > 1e-12))
             level_entry["pred_delta_acc"] = level_entry["val_pred_delta_acc"]
         levels.append(level_entry)
         if return_draw_predictions:
@@ -3181,7 +3312,9 @@ def recognizer_degradation_sweep(
 
     p_cross = None
     for a, b in zip(levels, levels[1:]):
-        if (a["obs_delta_acc"] >= 0 > b["obs_delta_acc"]) or (a["obs_delta_acc"] < 0 <= b["obs_delta_acc"]):
+        if ((a["obs_delta_acc"] >= 0 >= b["obs_delta_acc"]) and (a["obs_delta_acc"] > 0 or b["obs_delta_acc"] < 0)) or (
+            (a["obs_delta_acc"] <= 0 <= b["obs_delta_acc"]) and (a["obs_delta_acc"] < 0 or b["obs_delta_acc"] > 0)
+        ):
             denom = b["obs_delta_acc"] - a["obs_delta_acc"]
             t = -a["obs_delta_acc"] / denom if abs(denom) > 1e-12 else 0.5
             p_cross = float(a["p"] + t * (b["p"] - a["p"]))
@@ -3284,7 +3417,8 @@ def validation_policy_risk(
         wrong = float(np.mean(chosen != (test_delta_acc > 0))) if abs(test_delta_acc) > 1e-12 else 0.0
         result[name] = dict(wrong_choice_pct=100 * wrong, expected_loss_pp=wrong * abs(test_delta_acc))
         if test_delta_wf1 is not None:
-            wrong_wf1 = float(np.mean(chosen != (test_delta_wf1 > 0)))
+            wrong_wf1 = float(np.mean(chosen != (test_delta_wf1 > 0))) if abs(test_delta_wf1) > 1e-12 else 0.0
+            result[name]["wrong_choice_wf1_pct"] = 100 * wrong_wf1
             result[name]["expected_loss_wf1_pp"] = wrong_wf1 * abs(test_delta_wf1)
     return result
 
@@ -3294,10 +3428,13 @@ def bonferroni_alpha(family_size=9, alpha=0.05):
 
 
 def cluster_bootstrap_wf1_diff(rows_a, preds_b, cluster_key="vid", n_draws=10000, alpha=0.05, seed=42):
+    if not rows_a or len(rows_a) != len(preds_b):
+        raise ValueError("rows_a and preds_b must be non-empty and match in length")
+    validate_cluster_ids([rows_a], cluster_key)
     labels = np.asarray([r["label"] for r in rows_a], dtype=np.int64)
     preds_a = np.asarray([r["prediction"] for r in rows_a], dtype=np.int64)
     preds_b = np.asarray(preds_b, dtype=np.int64)
-    clusters = np.asarray([str(r.get(cluster_key, r["vid"])) for r in rows_a])
+    clusters = np.asarray([str(r[cluster_key]) for r in rows_a])
     uniq = np.unique(clusters)
     n_c = len(uniq)
     n_classes = int(max(labels.max(), preds_a.max(), preds_b.max())) + 1
@@ -3348,8 +3485,10 @@ def paired_multiseed_cluster_bootstrap_metric_diff(
         raise ValueError(f"Unknown metric: {metric}")
     if not runs_a or len(runs_a) != len(runs_b_preds):
         raise ValueError("runs_a and runs_b_preds must be non-empty and match in length")
-    eff_key = cluster_key if cluster_key in runs_a[0][0] else "vid"
-    uniq = sorted({str(r.get(eff_key, r["vid"])) for rows in runs_a for r in rows})
+    if any(not ra or len(ra) != len(pb) for ra, pb in zip(runs_a, runs_b_preds)):
+        raise ValueError("each seed's runs_a and runs_b_preds must be non-empty and match in length")
+    validate_cluster_ids(runs_a, cluster_key)
+    uniq = sorted({str(r[cluster_key]) for rows in runs_a for r in rows})
     n_c = len(uniq)
     pos = {c: i for i, c in enumerate(uniq)}
 
@@ -3363,7 +3502,7 @@ def paired_multiseed_cluster_bootstrap_metric_diff(
         labels = np.asarray([int(r["label"]) for r in rows_a], dtype=np.int64)
         pa = np.asarray([int(r["prediction"]) for r in rows_a], dtype=np.int64)
         pb = np.asarray(preds_b, dtype=np.int64)
-        c_idx = np.asarray([pos[str(r.get(eff_key, r["vid"]))] for r in rows_a], dtype=np.int64)
+        c_idx = np.asarray([pos[str(r[cluster_key])] for r in rows_a], dtype=np.int64)
 
         def _tab(p):
             tp = np.zeros((n_c, n_classes), dtype=np.float64)
@@ -3467,9 +3606,12 @@ def pooled_session_bootstrap_wf1_diff(
     per_session = []
 
     for s_idx, (runs_a, runs_b_preds) in enumerate(zip(session_runs_a, session_runs_b_preds)):
-        eff_key = cluster_key if cluster_key in runs_a[0][0] else "vid"
-        clusters_ref = np.asarray([str(r.get(eff_key, r["vid"])) for r in runs_a[0]])
-        uniq = np.unique(clusters_ref)
+        if not runs_a or len(runs_a) != len(runs_b_preds):
+            raise ValueError("each session's runs_a and runs_b_preds must be non-empty and match in length")
+        if any(not ra or len(ra) != len(pbs) for ra, pbs in zip(runs_a, runs_b_preds)):
+            raise ValueError("each seed's runs_a and runs_b_preds must be non-empty and match in length")
+        validate_cluster_ids(runs_a, cluster_key)
+        uniq = sorted({str(r[cluster_key]) for rows in runs_a for r in rows})
         n_c = len(uniq)
         pos = {c: i for i, c in enumerate(uniq)}
         max_cls = max(
@@ -3482,7 +3624,7 @@ def pooled_session_bootstrap_wf1_diff(
         def _tab(rows, preds):
             labels = np.asarray([int(r["label"]) for r in rows], dtype=np.int64)
             p = np.asarray(preds, dtype=np.int64)
-            c_idx = np.asarray([pos[str(r.get(eff_key, r["vid"]))] for r in rows], dtype=np.int64)
+            c_idx = np.asarray([pos[str(r[cluster_key])] for r in rows], dtype=np.int64)
             tp = np.zeros((n_c, n_classes), dtype=np.float64)
             fp = np.zeros((n_c, n_classes), dtype=np.float64)
             fn = np.zeros((n_c, n_classes), dtype=np.float64)
@@ -3526,7 +3668,7 @@ def pooled_session_bootstrap_wf1_diff(
 
 
 def holm_bonferroni_correction(pvalues, alpha=0.05):
-    """Holm step-down multiplicity correction (Appendix F Table 16 over nine baselines)."""
+    """Holm step-down multiplicity correction (Appendix F Table 17 over nine baselines)."""
     p = np.asarray(pvalues, dtype=np.float64)
     m = len(p)
     order = np.argsort(p)
@@ -3536,7 +3678,7 @@ def holm_bonferroni_correction(pvalues, alpha=0.05):
         val = min(1.0, float((m - rank) * p[idx]))
         running_max = max(running_max, val)
         adjusted[idx] = running_max
-    rejected = [bool(v < alpha) for v in adjusted.tolist()]
+    rejected = [bool(v <= alpha) for v in adjusted.tolist()]
     return dict(
         alpha=float(alpha),
         raw_pvalues=[float(v) for v in p.tolist()],
@@ -3549,7 +3691,7 @@ def holm_bonferroni_correction(pvalues, alpha=0.05):
 def cremad_unimodal_consensus_break_rate(both_right_fused_right, both_right_fused_wrong):
     """Conditional consensus-breaking rate (%) from unimodal/multimodal outcome percentages.
 
-    Matches Section 4.4 and Appendix E ('Audio-video fusion on CREMA-D', Kontras et al. 2025 Fig. 4).
+    Matches Section 2 and Appendix E ('Audio-video fusion on CREMA-D', Kontras et al. 2026 Fig. 4).
     """
     denom = float(both_right_fused_right) + float(both_right_fused_wrong)
     if denom <= 0.0:
@@ -3617,7 +3759,7 @@ def external_filter_replay(
     if not test_runs or not test_runs[0]:
         return None
     sample = test_runs[0][0]
-    if score_key is None and "gamma" in sample and "rho" in sample:
+    if score_key is None and sample.get("gamma") is not None and sample.get("rho") is not None:
         return filter_replay_analysis(
             test_runs,
             delta_gamma=delta_gamma,
@@ -3744,7 +3886,8 @@ def exact_sign_flip_pvalue(diffs):
     rng = np.random.RandomState(42)
     sims = 20000
     signs = rng.choice([-1.0, 1.0], size=(sims, n))
-    return float(np.mean(np.abs((signs * d).mean(axis=1)) >= obs - 1e-12))
+    extreme = int(np.count_nonzero(np.abs((signs * d).mean(axis=1)) >= obs - 1e-12))
+    return float((extreme + 1) / (sims + 1))
 
 
 def exact_sign_test_pvalue(diffs):
@@ -3884,7 +4027,17 @@ def evaluate_external_predictions(
         consensus_breaking_share_pct=cb_share_pooled,
         consensus_breaking_share_per_seed_mean_pct=_mean("consensus_breaking_share_pct"),
         default_wf1=_mean("default_wf1"),
+        default_wf1_sd=(
+            float(np.std([p["default_wf1"] for p in per_seed], ddof=1))
+            if len(per_seed) > 1
+            else 0.0
+        ),
         skip_wf1=_mean("skip_wf1"),
+        skip_wf1_sd=(
+            float(np.std([p["skip_wf1"] for p in per_seed], ddof=1))
+            if len(per_seed) > 1
+            else 0.0
+        ),
         delta_wf1=_mean("delta_wf1"),
         skip_minus_default_ci=ci,
         filter_replay=ext_filter,
