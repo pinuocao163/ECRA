@@ -15,7 +15,7 @@ The evidence bank contains every utterance of the training dialogues together wi
 3. **Combined similarity** is `s = 0.7 · s_text + 0.3 · s_mm`.
 4. Bank utterances from the target's own dialogue are excluded, and the five utterances with the highest combined similarity are retrieved. Ties keep the bank order, which follows the training dialogue order and then the utterance index.
 
-Each retrieved example contributes its gold label, combined similarity, preceding context, and utterance to the prompt. With `s̃ = (s + 1) / 2`, the four evidence-support fields used to compute `ρ_i` in Section 3.7 and Appendix F are the rescaled top combined similarity, the rescaled mean combined similarity of the five examples, the rescaled mean audio-visual similarity of the five examples, and the fraction of retrieved labels equal to the annotated label.
+Each retrieved example contributes its gold label, combined similarity, preceding context, and utterance to the prompt. With `s̃ = (s + 1) / 2`, the four evidence-support fields used to compute `ρ_i` in Section 3.6 and Appendix F are the rescaled top combined similarity, the rescaled mean combined similarity of the five examples, the rescaled mean audio-visual similarity of the five examples, and the fraction of retrieved labels equal to the annotated label.
 
 ## Prompts
 

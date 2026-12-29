@@ -22,7 +22,7 @@ run pcgnet_standalone --base-only --set 'backbone="pcgnet"'
 run pcgnet_ecra --set 'backbone="pcgnet"'
 run frozen_sdt --set freeze_backbone=true --set "backbone_checkpoint=\"${WORK}/ablations/sdt_standalone\""
 if [[ "${DATASET}" != m3ed ]]; then
-    # Table 16 applies these policies to the standalone SDT reference and tunes kappa on validation.
+    # Table 14 applies these policies to the standalone SDT reference and tunes kappa on validation.
     "${PYTHON_BIN}" -m ecra replay --config "${CONFIG}" --work "${WORK}" --name ablations/frozen_sdt
 fi
 run frozen_sdt_e2e_gate --set freeze_backbone=true --set 'fusion_mode="e2e_gate"' --set "backbone_checkpoint=\"${WORK}/ablations/sdt_standalone\""

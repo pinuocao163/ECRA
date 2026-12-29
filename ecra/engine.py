@@ -2,6 +2,7 @@ import copy
 import json
 import random
 import time
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -396,32 +397,39 @@ def select_admission_thresholds(
     rho_grid=(0.40, 0.50, 0.60, 0.70, 0.80),
     gamma_grid=(0.70, 0.75, 0.80, 0.85, 0.90, 0.95),
 ):
-    from sklearn.metrics import f1_score
+    """Choose thresholds by mean validation W-F1 across seed runs."""
+    if not val_rows or not rho_grid or not gamma_grid:
+        raise ValueError("threshold selection requires validation predictions and a nonempty grid")
+    runs = [val_rows] if isinstance(val_rows[0], dict) else val_rows
+    arrays = []
+    for seed_rows in runs:
+        if not seed_rows:
+            raise ValueError("each seed needs validation predictions")
+        labels = np.asarray([r["label"] for r in seed_rows])
+        base = np.asarray([r["reference_prediction"] for r in seed_rows])
+        valid = np.asarray([bool(r.get("valid", False)) for r in seed_rows])
+        rho = np.asarray([float(r.get("rho", 0.0)) for r in seed_rows])
+        gamma = np.asarray([float(r.get("gamma", 0.0)) for r in seed_rows])
+        eligible = valid & (rho >= min(rho_grid)) & (gamma >= min(gamma_grid))
+        if any(
+            candidate and "unfiltered_prediction" not in row and not row.get("admitted", False)
+            for row, candidate in zip(seed_rows, eligible)
+        ):
+            raise ValueError("validation rows lack unfiltered predictions; rerun checkpoint evaluation on val")
+        final = np.asarray([r.get("unfiltered_prediction", r["prediction"]) for r in seed_rows])
+        arrays.append((labels, base, valid, rho, gamma, final))
 
-    if not val_rows:
-        raise ValueError("threshold selection requires validation predictions")
-    labels = np.asarray([r["label"] for r in val_rows], dtype=np.int64)
-    base = np.asarray([r["reference_prediction"] for r in val_rows], dtype=np.int64)
-    valid = np.asarray([bool(r.get("valid", False)) for r in val_rows], dtype=bool)
-    rho = np.asarray([float(r.get("rho", 0.0)) for r in val_rows], dtype=np.float64)
-    gamma = np.asarray([float(r.get("gamma", 0.0)) for r in val_rows], dtype=np.float64)
-    eligible = valid & (rho >= min(rho_grid)) & (gamma >= min(gamma_grid))
-    if any(
-        "unfiltered_prediction" not in row and not row.get("admitted", False)
-        for row, candidate in zip(val_rows, eligible) if candidate
-    ):
-        raise ValueError("validation rows lack unfiltered predictions; rerun checkpoint evaluation on val")
-    final = np.asarray(
-        [r.get("unfiltered_prediction", r["prediction"]) for r in val_rows], dtype=np.int64
-    )
-    best = dict(delta_rho=0.60, delta_gamma=0.85, weighted_f1=-1.0)
+    best = None
     for dr in rho_grid:
         for dg in gamma_grid:
-            admit = valid & (rho >= dr) & (gamma >= dg)
-            preds = np.where(admit, final, base)
-            score = float(100.0 * f1_score(labels, preds, average="weighted", zero_division=0))
-            if score > best["weighted_f1"]:
-                best = dict(delta_rho=float(dr), delta_gamma=float(dg), weighted_f1=score)
+            seed_scores = []
+            for labels, base, valid, rho, gamma, final in arrays:
+                admit = valid & (rho >= dr) & (gamma >= dg)
+                seed_scores.append(100.0 * f1_score(labels, np.where(admit, final, base), average="weighted", zero_division=0))
+            score = float(np.mean(seed_scores))
+            if best is None or score > best["weighted_f1"]:
+                best = dict(delta_rho=float(dr), delta_gamma=float(dg), weighted_f1=score,
+                            weighted_f1_by_seed=seed_scores)
     return best
 
 
@@ -504,7 +512,7 @@ def run_causal_audit(
 ):
     """Verify strict causal isolation via truncation and future-turn replacement.
 
-    Matches Appendix F ('Causal audit'): truncating or replacing future turns must change
+    Matches Appendix F ('Causal baselines'): truncating or replacing future turns must change
     no prediction and leave past logits invariant up to numerical tolerance.
     """
     model.eval()
@@ -675,29 +683,25 @@ def evaluate_checkpoint_degradation_sweep(
 ):
     """Jointly degrade reference logits and cached LLM labels with full fusion-layer recomputation.
 
-    Unlike logit-only gating replay, replacing cached labels here updates each corrupted turn's
-    class prior p^llm and neighbor-label support fraction r_4^rho, then re-runs the fixed trained
-    fusion head (psi, source_gate, hint_gate, vad_gate, step_gate, classifier) on the fixed
-    admitted set S_ECRA to obtain genuinely recomputed proposals h^rel, steps eta, and fused
-    predictions f_deg.
+    Recompute label support and hard admission on both test and validation inputs.
+    The clean admitted set determines which turns can be selected for corruption.
     """
     encoded_test, test_rows = _cache_encoded_batches(
         model, features, test_vids, config, cache, device
     )
-    val_rows = None
+    encoded_val, val_rows = None, None
     if val_vids is not None:
-        _, val_rows = _cache_encoded_batches(model, features, val_vids, config, cache, device)
+        encoded_val, val_rows = _cache_encoded_batches(model, features, val_vids, config, cache, device)
 
     n_classes = model.classes
 
-    def _recompute_fusion(z_deg_np, llm_deg_np, corrupted_indices):
+    def _recompute_fusion(batches, rows, label_map, z_deg_np, llm_deg_np, corrupted_indices):
         corrupted_set = set(int(i) for i in corrupted_indices)
-        n_total = len(test_rows)
-        rel_z_out = np.empty((n_total, n_classes), dtype=np.float64)
-        eta_out = np.empty(n_total, dtype=np.float64)
+        n_total = len(rows)
+        admitted_out = np.empty(n_total, dtype=bool)
         final_z_out = np.empty((n_total, n_classes), dtype=np.float64)
 
-        for eb in encoded_test:
+        for eb in batches:
             cog_mod = eb["cognitive"].clone()
             z_mod = eb["base_logits"].clone()
             for local_i, (b_idx, t_idx) in enumerate(eb["positions"]):
@@ -706,10 +710,10 @@ def evaluate_checkpoint_degradation_sweep(
                     z_deg_np[flat_i], dtype=z_mod.dtype, device=device
                 )
                 if flat_i in corrupted_set:
-                    row = test_rows[flat_i]
-                    neighbors = None
-                    if retrieved_labels is not None:
-                        neighbors = retrieved_labels.get((str(row["vid"]), int(row["turn_id"])))
+                    row = rows[flat_i]
+                    neighbors = row.get("retrieved_labels")
+                    if not neighbors and label_map is not None:
+                        neighbors = label_map.get((str(row["vid"]), int(row["turn_id"])))
                     corrupt_cognitive_turn_(
                         cog_mod[b_idx, t_idx],
                         int(llm_deg_np[flat_i]),
@@ -723,18 +727,17 @@ def evaluate_checkpoint_degradation_sweep(
                 eb["base_logits"],
                 cog_mod,
                 eb["valid"],
-                admitted_override=eb["admitted"],
                 base_logits_override=z_mod,
             )
-            rel_cpu = fused["rel_logits"].cpu().numpy()
-            eta_cpu = fused["eta"].cpu().numpy()
+            admitted_cpu = fused["admitted"].cpu().numpy()
             fin_cpu = fused["logits"].cpu().numpy()
             for local_i, (b_idx, t_idx) in enumerate(eb["positions"]):
                 flat_i = eb["start"] + local_i
-                rel_z_out[flat_i] = rel_cpu[b_idx, t_idx]
-                eta_out[flat_i] = float(eta_cpu[b_idx, t_idx])
+                admitted_out[flat_i] = admitted_cpu[b_idx, t_idx]
                 final_z_out[flat_i] = fin_cpu[b_idx, t_idx]
-        return rel_z_out, eta_out, final_z_out
+        return final_z_out, admitted_out
+
+    val_label_map = retrieved_labels if val_retrieved_labels is None else val_retrieved_labels
 
     return (
         recognizer_degradation_sweep(
@@ -748,7 +751,8 @@ def evaluate_checkpoint_degradation_sweep(
             val_retrieved_labels=val_retrieved_labels,
             corruption_target=corruption_target,
             return_draw_predictions=return_draw_predictions,
-            recompute_fn=_recompute_fusion,
+            recompute_fn=partial(_recompute_fusion, encoded_test, test_rows, retrieved_labels),
+            val_recompute_fn=partial(_recompute_fusion, encoded_val, val_rows, val_label_map) if val_rows else None,
             require_retrieval_evidence=require_retrieval_evidence,
         ),
         test_rows,

@@ -1,5 +1,6 @@
 import argparse
 import json
+from itertools import product
 from pathlib import Path
 
 import numpy as np
@@ -48,6 +49,7 @@ from .consensus import (
     paired_multiseed_cluster_bootstrap_wf1_diff,
     pooled_break_even_stats,
     pooled_breaking_condition_diagnostics,
+    pooled_corpus_agreement_harm_gap,
     pooled_disagreement_selection_diagnostics,
     pooled_margin_quartile_analysis,
     pooled_odds_and_lambda,
@@ -79,6 +81,7 @@ from .retrieval import DualCueRetrieval, causal_context, make_messages
 
 EXAMPLE_FIELDS = ("vid", "turn_id", "label", "score", "text_score", "multimodal_score")
 LOCAL_PATHS = ("features", "partitions", "generator")
+TUNED_LOSS_WEIGHTS = (0.1, 0.2, 0.3, 0.5)
 SUMMARY_FIELDS = (
     "beneficial_flips",
     "harmful_flips",
@@ -318,9 +321,74 @@ def command_corrupt(args, config):
     print(f"wrote corrupted cache to {out_path}")
 
 
+def validation_scope(config, splits):
+    return dict(dataset=config["dataset"], backbone=config.get("backbone", "sdt"),
+                train=sorted(splits["train"]), val=sorted(splits["val"]))
+
+
+def apply_validation_selections(config, splits, selections):
+    config = dict(config)
+    scope = validation_scope(config, splits)
+    for path in selections:
+        selection = json.loads(Path(path).read_text(encoding="utf-8"))
+        kind = selection.get("kind")
+        source = selection.get("scope")
+        is_transferred = (
+            kind == "admission_thresholds" and scope["dataset"] == "M3ED"
+            and source and source["dataset"] in ("IEMOCAP", "MELD")
+        )
+        if source != scope and not is_transferred:
+            raise ValueError(f"{path}: validation selection belongs to another corpus, backbone, or split")
+        if kind == "admission_thresholds":
+            config.update(support_threshold=selection["delta_rho"], confidence_threshold=selection["delta_gamma"])
+        elif kind == "auxiliary_weights":
+            config.update({key: selection["selected"][key] for key in ("lambda_llm", "lambda_rel", "lambda_aff")})
+        else:
+            raise ValueError(f"{path}: unknown validation selection kind {kind!r}")
+    return config
+
+
+def command_tune_aux(args, config):
+    if (args.base_only or config.get("fusion_mode", "ecra") != "ecra"
+            or config.get("admission_mode", "hard") != "hard"
+            or config.get("skip_agreements") or config.get("consensus_preserving")
+            or config.get("lambda_con", 0) or config.get("trust_mode", "default") != "default"
+            or not all(config.get(key, True) for key in
+                       ("use_admission", "use_residual", "use_confidence", "use_support", "use_vad_hints"))):
+        raise ValueError("Appendix F tunes auxiliary weights on the default ECRA fusion and hard admission")
+    splits = read_splits(args.work)
+    config = apply_validation_selections(config, splits, args.validation_selection)
+    features = prepare_m3ed_visual(load_features(config["features"]), splits["train"], config)
+    cache_path = Path(args.work) / (args.cache_file or "cache.jsonl")
+    cache = load_cache(cache_path, features, config, splits=splits)
+    seeds = args.seeds or config["seeds"]
+    candidates = []
+    for llm, aff in product(TUNED_LOSS_WEIGHTS, repeat=2):
+        weights = dict(lambda_llm=llm, lambda_rel=0.1, lambda_aff=aff)
+        candidate = dict(config, **weights)
+        scores, epochs = [], []
+        for seed in seeds:
+            model, best = fit(
+                features, splits["train"], splits["val"], candidate, cache, candidate["confusable_pairs"],
+                seed, args.device, log_prefix=f"aux ({llm:g}, {aff:g}), seed {seed} ",
+            )
+            scores.append(best["score"])
+            epochs.append(best["epoch"])
+            del model
+        candidates.append(dict(**weights, validation_weighted_f1=aggregate(scores), selected_epochs=epochs))
+    selected = max(candidates, key=lambda row: row["validation_weighted_f1"]["mean"])
+    result = dict(kind="auxiliary_weights", scope=validation_scope(config, splits), seeds=seeds,
+                  selected=selected, candidates=candidates)
+    destination = Path(args.output) if args.output else run_directory(args) / "selected_aux_weights.json"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    print(f"selected auxiliary weights ({selected['lambda_llm']:g}, 0.1, {selected['lambda_aff']:g}) on validation")
+
+
 def command_train(args, config):
     features = load_features(config["features"])
     splits = read_splits(args.work)
+    config = apply_validation_selections(config, splits, getattr(args, "validation_selection", ()))
     features = prepare_m3ed_visual(features, splits["train"], config)
     cache_path = Path(args.work) / (getattr(args, "cache_file", None) or "cache.jsonl")
     cache = None if args.base_only else load_cache(cache_path, features, config, splits=splits)
@@ -341,6 +409,11 @@ def command_train(args, config):
             log_prefix=f"seed {seed} ",
         )
         evaluate(model, features, splits["val"], config, cache, args.device, destination, name="val")
+        if getattr(args, "validation_only", False):
+            print(f"seed {seed}: epoch {best['epoch']}, validation W-F1 {best['score']:.2f}", flush=True)
+            del model
+            torch.cuda.empty_cache()
+            continue
         metrics, _ = evaluate(
             model, features, splits["test"], config, cache, args.device, destination, name="test"
         )
@@ -352,12 +425,14 @@ def command_train(args, config):
         )
         del model
         torch.cuda.empty_cache()
-    command_summarize(args, config)
+    if not getattr(args, "validation_only", False):
+        command_summarize(args, config)
 
 
 def command_oof(args, config):
     features = load_features(config["features"])
     splits = read_splits(args.work)
+    config = apply_validation_selections(config, splits, getattr(args, "validation_selection", ()))
     if getattr(args, "cache_file", None) or config.get("freeze_backbone"):
         raise ValueError("OOF requires fold-specific caches and a reference trained in each fold")
     train_vids = np.asarray(splits["train"])
@@ -437,18 +512,30 @@ def command_evaluate(args, config):
 
 def command_select_thresholds(args, config):
     directory = run_directory(args)
-    runs = sorted(path for path in directory.iterdir() if (path / "val_predictions.jsonl").exists())
-    if not runs:
-        raise FileNotFoundError(f"no val_predictions.jsonl found under {directory}")
-    val_rows = [row for path in runs for row in read_jsonl(path / "val_predictions.jsonl")]
+    runs = {int(path.name): path / "val_predictions.jsonl" for path in directory.iterdir()
+            if path.name.isdigit() and (path / "val_predictions.jsonl").exists()}
+    seeds = sorted(args.seeds or runs)
+    if not seeds or any(seed not in runs for seed in seeds):
+        raise FileNotFoundError(f"missing requested validation predictions under {directory}")
+    splits = read_splits(args.work)
+    val_runs = [read_jsonl(runs[seed]) for seed in seeds]
+    expected_dialogues = set(splits["val"])
+    if any({row["vid"] for row in rows} != expected_dialogues for rows in val_runs):
+        raise ValueError("each seed must cover the validation dialogues in splits.json")
+    expected_turns = {key: row["label"] for key, row in index_prediction_turns(val_runs[0]).items()}
+    if any({key: row["label"] for key, row in index_prediction_turns(rows).items()} != expected_turns for rows in val_runs[1:]):
+        raise ValueError("validation runs must share the same labeled turns")
     if config["dataset"] == "M3ED":
         best = select_admission_thresholds(
-            val_rows, rho_grid=(config["support_threshold"],),
+            val_runs, rho_grid=(config["support_threshold"],),
             gamma_grid=(config["confidence_threshold"],),
         )
     else:
-        best = select_admission_thresholds(val_rows)
-    out_path = directory / "selected_thresholds.json"
+        best = select_admission_thresholds(val_runs)
+    best.update(kind="admission_thresholds", scope=validation_scope(config, splits), seeds=seeds,
+                tuned=config["dataset"] != "M3ED")
+    out_path = Path(args.output) if args.output else directory / "selected_thresholds.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(best, indent=2), encoding="utf-8")
     print(f"selected delta_rho={best['delta_rho']:.2f}, delta_gamma={best['delta_gamma']:.2f} (val W-F1 {best['weighted_f1']:.2f})")
 
@@ -1175,7 +1262,7 @@ def command_sweep(args, config):
             raise FileNotFoundError(f"val_predictions.jsonl required for sweep in {path}")
         val_runs_all.append(read_jsonl(val_path))
 
-    # Pool validation counts across the matched seeds for Table 13.
+    # Pool validation counts across the matched seeds for Table 11.
     validate_cluster_ids(val_runs_all, cluster_key)
     pooled_val_ag = pooled_break_even_stats(val_runs_all, group="agree", admitted_only=True)
     val_be_ci = validation_breakeven_ci(
@@ -1287,6 +1374,8 @@ def command_sweep(args, config):
             level=lvl_name,
             noise_scale=lvl_entries[0]["noise_scale"],
             corruption_rate=lvl_entries[0]["corruption_rate"],
+            admitted_count=float(np.mean([e["admitted_count"] for e in lvl_entries])),
+            val_admitted_count=float(np.mean([e["val_admitted_count"] for e in lvl_entries])),
             agree_count=mean_G,
             correct_agreements=mean_ok,
             wrong_agreements=mean_W,
@@ -1400,6 +1489,28 @@ def command_compare_break_even(args, config):
     print(f"wrote cross-corpus break-even analysis to {output}")
 
 
+def command_compare_filter_gaps(args, config):
+    tests = read_named_prediction_runs(args.corpus_run, "--corpus-run")
+    names = {name.upper(): runs for name, runs in tests.items()}
+    if len(tests) != len(LABELS) or names.keys() != LABELS.keys():
+        raise ValueError("compare-filter-gaps requires one --corpus-run for each of IEMOCAP, MELD, and M3ED")
+    seeds = sorted(args.seeds or config["seeds"])
+    corpora = {}
+    for name, runs in names.items():
+        if any(seed not in runs for seed in seeds):
+            raise ValueError(f"{name} is missing requested test seeds")
+        corpora[name] = ([runs[seed] for seed in seeds], "series" if name == "M3ED" else "vid")
+    report = pooled_corpus_agreement_harm_gap(
+        corpora, delta_gamma=config["confidence_threshold"], delta_rho=config["support_threshold"],
+        draws=args.bootstrap_draws, seed=config["seeds"][0],
+    )
+    report["seeds"] = seeds
+    output = Path(args.output) if args.output else Path(args.work) / "combined_filter_gap.json"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(f"wrote independently bootstrapped corpus gaps to {output}")
+
+
 def command_compare_llms(args, config):
     variants = read_named_prediction_runs(args.llm_run, "--llm-run")
     report = compare_llm_variants(
@@ -1413,7 +1524,7 @@ def command_compare_llms(args, config):
 
 
 def command_summarize_safeguards(args, config):
-    """Summarize the retrained safeguards in Tables 6, 7, and 10."""
+    """Summarize the retrained safeguards in Table 6 and Appendix B."""
     work = Path(args.work)
     entries = [f"unfiltered={work / 'ablations/all_records_xi'}",
                f"ecra={work / (args.name or 'runs')}"]
@@ -1526,9 +1637,10 @@ def command_compare_baselines(args, config):
             matched.append([baseline[key]["prediction"] for key in ecra])
         comparisons[name] = paired_multiseed_cluster_bootstrap_wf1_diff(
             [list(run.values()) for run in reference], matched, cluster_key=cluster_key,
-            n_draws=args.bootstrap_draws, seed=seeds[0],
+            n_draws=args.bootstrap_draws, seed=seeds[0], n_permutations=args.bootstrap_draws,
         )
-    correction = holm_bonferroni_correction([result["pvalue"] for result in comparisons.values()])
+        comparisons[name]["pvalue"] = comparisons[name]["permutation_pvalue"]
+    correction = holm_bonferroni_correction([result["permutation_pvalue"] for result in comparisons.values()])
     for result, adjusted in zip(comparisons.values(), correction["adjusted_pvalues"]):
         result["holm_pvalue"] = adjusted
     report = dict(seeds=seeds, cluster_key=cluster_key, family_size=len(comparisons), comparisons=comparisons)
@@ -1738,6 +1850,7 @@ COMMANDS = {
     "recompute-support": command_recompute_support,
     "corrupt": command_corrupt,
     "train": command_train,
+    "tune-aux": command_tune_aux,
     "oof": command_oof,
     "evaluate": command_evaluate,
     "causal-audit": command_causal_audit,
@@ -1749,6 +1862,7 @@ COMMANDS = {
     "sweep": command_sweep,
     "compare-llms": command_compare_llms,
     "compare-break-even": command_compare_break_even,
+    "compare-filter-gaps": command_compare_filter_gaps,
     "summarize-safeguards": command_summarize_safeguards,
     "compare-baselines": command_compare_baselines,
     "summarize-heldout": command_summarize_heldout,
@@ -1770,6 +1884,9 @@ def main():
     parser.add_argument("--output")
     parser.add_argument("--seeds", type=int, nargs="+")
     parser.add_argument("--base-only", action="store_true")
+    parser.add_argument("--validation-only", action="store_true", help="train and export validation predictions only")
+    parser.add_argument("--validation-selection", action="append", default=[],
+                        help="apply a selected_thresholds.json or selected_aux_weights.json from validation")
     parser.add_argument("--skip-agreements", action="store_true", help="apply ECRA+Dis. at checkpoint evaluation")
     parser.add_argument("--name")
     parser.add_argument("--checkpoint")
@@ -1815,7 +1932,7 @@ def main():
     )
     parser.add_argument("--filter-score-key")
     parser.add_argument("--llm-run", action="append", help="NAME=RUN_DIRECTORY for compare-llms")
-    parser.add_argument("--corpus-run", action="append", help="NAME=RUN_DIRECTORY for compare-break-even")
+    parser.add_argument("--corpus-run", action="append", help="NAME=RUN_DIRECTORY for cross-corpus comparisons")
     parser.add_argument("--baseline-run", action="append", help="NAME=RUN_DIRECTORY for compare-baselines")
     parser.add_argument("--asr-features", help="Whisper transcripts and their text features for asr-replay")
     parser.add_argument("--baseline-llm", default="Qwen2.5-1.5B")
@@ -1824,4 +1941,8 @@ def main():
         "--set", dest="overrides", action="append", type=parse_override, default=[]
     )
     args = parser.parse_args()
+    if args.validation_only and args.command != "train":
+        parser.error("--validation-only requires train")
+    if args.validation_selection and args.command not in ("train", "tune-aux", "oof"):
+        parser.error("--validation-selection requires train, tune-aux, or oof")
     COMMANDS[args.command](args, load_config(args.config, dict(args.overrides)))

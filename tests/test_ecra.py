@@ -1025,6 +1025,20 @@ class ConsensusAndSkipAgreements(unittest.TestCase):
 
 
 class PaperStrictAlignment(unittest.TestCase):
+    def test_wf1_permutation_swaps_whole_dialogues_across_seeds(self):
+        from ecra.consensus import paired_multiseed_cluster_bootstrap_wf1_diff
+
+        rows = [dict(vid=f"d{i}", label=i % 2, prediction=i % 2) for i in range(4)]
+        baseline = [1 - row["label"] for row in rows]
+        draws = 100
+        swaps = np.random.default_rng(42).integers(0, 2, size=(draws, 4))
+        extreme = np.sum((swaps.sum(axis=1) == 0) | (swaps.sum(axis=1) == 4))
+        result = paired_multiseed_cluster_bootstrap_wf1_diff(
+            [rows, rows], [baseline, baseline], n_draws=draws, n_permutations=draws,
+        )
+        self.assertEqual(result["mean"], 100)
+        self.assertEqual(result["permutation_pvalue"], (extreme + 1) / (draws + 1))
+
     def test_label_conflict_oracle_and_third_label_counts(self):
         from ecra.consensus import fusion_output_outcomes, label_conflict_oracle
 
@@ -1056,7 +1070,7 @@ class PaperStrictAlignment(unittest.TestCase):
         self.assertEqual(contrasts["shared_agreements"], dict(estimate=100.0, ci95=[100.0, 100.0]))
         self.assertEqual(contrasts["all_admitted_agreements"], dict(estimate=0.0, ci95=[0.0, 0.0]))
 
-    def test_llm_tables_use_per_seed_rates_and_expose_pooled_rates(self):
+    def test_llm_tables_pool_rates_and_keep_per_seed_counts(self):
         from ecra.consensus import compare_llm_variants
 
         first = [dict(vid="d", turn_id=i, label=0, reference_prediction=0,
@@ -1067,7 +1081,9 @@ class PaperStrictAlignment(unittest.TestCase):
         result = compare_llm_variants({"small": runs, "large": runs}, "small", draws=10)
         variant = result["variants"]["small"]
         summary = variant["summary"]
-        self.assertEqual(summary["a_pct"], 62.5)
+        self.assertEqual(summary["a_pct"], 40.0)
+        self.assertEqual(summary["same_turns_a_pct"], 40.0)
+        self.assertEqual([run["a_pct"] for run in variant["per_seed"]], [25.0, 100.0])
         self.assertEqual(summary["share_pct"], 40.0)
         self.assertEqual(summary["same_turns_share_pct"], 40.0)
         self.assertEqual(summary["n_agree_at_risk"], 1.0)
@@ -1140,7 +1156,7 @@ class PaperStrictAlignment(unittest.TestCase):
         from ecra.consensus import agreement_skipping_by_emotion
 
         cases = [(0, 0, 1, 0, True), (1, 1, 0, 0, True), (0, 0, 1, 2, True),
-                 (2, 2, 1, 2, True), (2, 2, 0, 2, False), (1, 0, 0, 0, True)]
+                 (2, 2, 1, 2, True), (2, 2, 0, 2, False), (1, 0, 0, 0, True), (1, 1, 1, 1, False)]
         rows = [dict(reference_prediction=b, llm_label=l, prediction=f, label=y, admitted=a)
                 for b, l, f, y, a in cases]
         result = agreement_skipping_by_emotion([rows, rows], ["happy", "excited", "neutral"], [(0, 1)])
@@ -1151,6 +1167,40 @@ class PaperStrictAlignment(unittest.TestCase):
         self.assertIsNone(by_emotion["neutral"]["confusable_partner"])
         self.assertEqual(result["all_emotions"], dict(repairs_given_up_per_run=1, harms_avoided_per_run=2,
                                                       harms_to_partner_per_run=1))
+        self.assertEqual(result["partner_flip_chance"], dict(
+            all_harms=dict(observed_pct=50.0, uniform_chance_pct=25.0, class_prior_chance_pct=12.5),
+            harms_with_partner=dict(observed_pct=100.0, uniform_chance_pct=50.0, class_prior_chance_pct=25.0),
+        ))
+
+    def test_corpus_filter_gaps_use_independent_cluster_draws_and_inverse_variance(self):
+        from ecra.consensus import filter_replay_analysis, pooled_corpus_agreement_harm_gap
+
+        def rows(admitted_harms, blocked_harms):
+            return [
+                dict(vid=f"d{i}", series=f"s{i}", label=0, reference_prediction=0,
+                     prediction=harm, llm_label=0, gamma=gamma, rho=0.7, admitted=True)
+                for gamma, harms in ((0.9, admitted_harms), (0.7, blocked_harms))
+                for i, harm in enumerate(harms)
+            ]
+
+        a = rows([1, 1, 1, 0], [0, 1, 0, 0])
+        b = rows([0, 0, 0, 1], [0, 0, 0, 0])
+        corpora = {"IEMOCAP": ([a, a], "vid"), "MELD": ([a, a], "vid"), "M3ED": ([b, b], "series")}
+        report = pooled_corpus_agreement_harm_gap(corpora, draws=500, seed=42)
+        first = report["corpora"]["IEMOCAP"]
+        key = "q on agreements, admitted - blocked"
+        self.assertEqual(first["estimate_pp"], filter_replay_analysis([a, a], draws=10)["contrasts"][key]["estimate"])
+        self.assertEqual(first["estimate_pp"], 50.0)
+        self.assertEqual(first["n_clusters"], 4)
+        self.assertEqual(first["n_seeds"], 2)
+        self.assertEqual(report["corpora"]["M3ED"]["estimate_pp"], 25.0)
+        self.assertNotEqual(first["bootstrap_variance_pp2"], report["corpora"]["MELD"]["bootstrap_variance_pp2"])
+        entries = list(report["corpora"].values())
+        expected = sum(e["estimate_pp"] / e["bootstrap_variance_pp2"] for e in entries)
+        expected /= sum(1 / e["bootstrap_variance_pp2"] for e in entries)
+        self.assertAlmostEqual(report["estimate_pp"], expected)
+        single_seed = pooled_corpus_agreement_harm_gap({"IEMOCAP": ([a], "vid")}, draws=500, seed=42)
+        self.assertEqual(first["bootstrap_variance_pp2"], single_seed["corpora"]["IEMOCAP"]["bootstrap_variance_pp2"])
 
     def test_mkfm_elicitation_keeps_external_predictions(self):
         from unittest.mock import patch
@@ -1300,6 +1350,28 @@ class PaperStrictAlignment(unittest.TestCase):
         selected = select_admission_thresholds([row], rho_grid=(0.6, 0.5), gamma_grid=(0.8,))
         self.assertEqual(selected["delta_rho"], 0.5)
         self.assertEqual(selected["weighted_f1"], 100.0)
+
+    def test_validation_thresholds_average_seed_f1(self):
+        from ecra.engine import select_admission_thresholds
+
+        row = dict(label=0, valid=True, admitted=False, rho=0.5, gamma=0.9)
+        repair = dict(row, reference_prediction=1, prediction=1, unfiltered_prediction=0)
+        harm = dict(row, reference_prediction=0, prediction=0, unfiltered_prediction=1)
+        runs = [[repair], [harm] * 4]
+        grid = dict(rho_grid=(0.6, 0.5), gamma_grid=(0.85,))
+        self.assertEqual(select_admission_thresholds(runs, **grid)["delta_rho"], 0.6)
+        runs[1] += [dict(harm, unfiltered_prediction=0)] * 2
+        selected = select_admission_thresholds(runs, **grid)
+        self.assertEqual(selected["delta_rho"], 0.5)
+        self.assertEqual(selected["weighted_f1_by_seed"], [100.0, 50.0])
+        self.assertEqual(select_admission_thresholds(runs[0] + runs[1], **grid)["delta_rho"], 0.6)
+
+    def test_validation_breakeven_needs_the_requested_series(self):
+        from ecra.consensus import validation_breakeven_ci
+
+        rows = [dict(vid="d", label=0, reference_prediction=0, prediction=1, llm_label=0, admitted=True)]
+        with self.assertRaisesRegex(ValueError, "Missing series"):
+            validation_breakeven_ci([rows], cluster_key="series", draws=10)
 
     def test_filter_coverage_is_defined_over_turns_at_risk(self):
         from ecra.consensus import filter_replay_analysis
@@ -2154,7 +2226,7 @@ class PaperStrictAlignment(unittest.TestCase):
         )
         from ecra.engine import evaluate_appraisal_hint_permutation
 
-        # 1. Appendix A exact validation check error probabilities (IEMOCAP/MELD/M3ED)
+        # 1. Appendix C exact validation check error probabilities (IEMOCAP/MELD/M3ED)
         self.assertAlmostEqual(100 * validation_check_error_bound(4, 9.2 / 11.0)["exact_prob"], 12.8, delta=0.1)
         self.assertAlmostEqual(100 * validation_check_error_bound(6, 11.6 / 13.0)["exact_prob"], 1.9, delta=0.1)
         self.assertAlmostEqual(100 * validation_check_error_bound(13, 17.6 / 20.8)["exact_prob"], 0.15, delta=0.01)
@@ -2193,7 +2265,7 @@ class PaperStrictAlignment(unittest.TestCase):
         self.assertIn("q1_q2_share_of_agree_net_loss_pct", pmq)
         self.assertIn("q1_q2_share_of_disagree_net_gain_pct", pmq)
 
-        # 5. command_replay exposes Table 14 skip_minus_full_gate, Appendix D skip_minus_gamma_threshold,
+        # 5. command_replay exposes Table 13 skip_minus_full_gate, Appendix D skip_minus_gamma_threshold,
         #    and all pooled diagnostic summaries; command_sweep exposes sign_correct & wrong_sign_levels
         cfg = small_config()
         va1 = self._make_rich_rows(40, seed=93)
@@ -2412,7 +2484,7 @@ class PaperStrictAlignment(unittest.TestCase):
         from ecra.engine import evaluate_checkpoint_degradation_sweep
 
         torch.manual_seed(17)
-        cfg = small_config()
+        cfg = dict(small_config(), support_threshold=0.7)
         lengths = {f"d{i}": 5 for i in range(4)}
         features = synthetic_features(lengths)
         cache = {
@@ -2429,10 +2501,13 @@ class PaperStrictAlignment(unittest.TestCase):
         with torch.no_grad():
             model.theta_eta.fill_(4.0)
             model.step_gate.bias.fill_(4.0)
+            model.theta_rho.copy_(torch.tensor([-10.0, -10.0, -10.0, 10.0]))
+        for record in cache.values():
+            record["cognitive"][:, model.classes + 11] = 0.9
 
         retrieved = {
-            (vid, t): [(int(features["labels"][vid][t]) + 1) % 6] * 4
-            + [int(features["labels"][vid][t])]
+            (vid, t): [(int(features["labels"][vid][t]) + 1) % 6] * 3
+            + [(int(features["labels"][vid][t]) + 2) % 6] * 2
             for vid, n in lengths.items()
             for t in range(n)
         }
@@ -2461,6 +2536,12 @@ class PaperStrictAlignment(unittest.TestCase):
         l2_def_preds = sw_cache_only["draw_predictions"]["L2"][0][1]
         # Clean L1 matches exact model forward pass
         self.assertEqual(l1_def_preds, clean_preds)
+        self.assertEqual(sw_cache_only["levels"][0]["admitted_count"], 10)
+        self.assertEqual(sw_cache_only["levels"][0]["val_admitted_count"], 10)
+        self.assertEqual(sw_cache_only["levels"][1]["admitted_count"], 0)
+        self.assertEqual(sw_cache_only["levels"][1]["val_admitted_count"], 0)
+        self.assertIsNone(sw_cache_only["levels"][1]["p_val"])
+        self.assertEqual(l2_def_preds, [r["reference_prediction"] for r in clean_rows])
 
         # Verify fuse_from_encoded genuinely changes rel_logits and logits when cache label is corrupted
         batch = synthetic_batch(cfg, lengths=(5, 5), admitted=True, seed=99)
@@ -2527,7 +2608,7 @@ class PaperStrictAlignment(unittest.TestCase):
         )
 
         # Build 5 validation seeds with sparse repairs: 3 seeds with 1 repair, 2 seeds with 0 repairs
-        # Per-seed average p* would be <= 60%, whereas pooled p* matches Table 10 (~88%)!
+        # Per-seed average p* would be <= 60%, whereas pooled p* matches Table 11 (~88%)!
         val_runs = []
         test_runs = []
         for s_idx in range(5):
