@@ -10,6 +10,11 @@ from .data import LABELS
 from .retrieval import make_mkfm_messages
 
 
+SELF_CONSISTENCY_SAMPLES = 5
+SELF_CONSISTENCY_TEMPERATURE = 0.7
+SELF_CONSISTENCY_TOP_P = 0.95
+
+
 def load_generator(path, device):
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -120,6 +125,71 @@ def generate_annotations(config, work, device, generator=None):
             )
 
 
+def sample_annotation_sets(config, prompts_path, destination, device, generator=None, seed=2026):
+    """Collect five complete stochastic annotation sets from the same prompts."""
+    model_path = Path(generator or config["generator"]).resolve()
+    output = destination / "sampled_responses.jsonl"
+    metadata_path = destination / "generation.json"
+    n_samples = SELF_CONSISTENCY_SAMPLES
+    batch_size = max(1, config["generation_batch_size"] // n_samples)
+    metadata = dict(
+        generator=str(model_path), prompts_sha256=hashlib.sha256(prompts_path.read_bytes()).hexdigest(),
+        max_input_tokens=config["max_input_tokens"], max_new_tokens=config["max_new_tokens"],
+        samples=n_samples, temperature=SELF_CONSISTENCY_TEMPERATURE, top_p=SELF_CONSISTENCY_TOP_P,
+        batch_size=batch_size, seed=seed,
+    )
+    if output.exists() and (not metadata_path.exists()
+                            or json.loads(metadata_path.read_text(encoding="utf-8")) != metadata):
+        raise ValueError(f"{output} has different or unknown generation inputs")
+    prompts = read_jsonl(prompts_path)
+    keys = [(row["vid"], row["turn_id"]) for row in prompts]
+    if not keys or len(set(keys)) != len(keys):
+        raise ValueError("sampling requires nonempty prompts with unique turns")
+    sampled = read_jsonl(output) if output.exists() else []
+    if ([(row["vid"], row["turn_id"]) for row in sampled] != keys[:len(sampled)]
+            or any(len(row["samples"]) != n_samples for row in sampled)):
+        raise ValueError(f"{output} does not match the ordered prompts and sample count")
+
+    if len(sampled) < len(prompts):
+        tokenizer, model = load_generator(model_path, device)
+        device = torch.device(device)
+        cuda_devices = [device.index if device.index is not None else torch.cuda.current_device()] if device.type == "cuda" else []
+        metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+        first_batch = len(sampled) // batch_size * batch_size
+        with torch.random.fork_rng(devices=cuda_devices), output.open("a", encoding="utf-8") as handle:
+            for start in range(first_batch, len(prompts), batch_size):
+                items = prompts[start : start + batch_size]
+                torch.random.default_generator.manual_seed(seed + start)
+                if cuda_devices:
+                    with torch.cuda.device(cuda_devices[0]):
+                        torch.cuda.manual_seed(seed + start)
+                responses, truncated = respond(
+                    tokenizer, model, items, config, device, do_sample=True,
+                    temperature=SELF_CONSISTENCY_TEMPERATURE, top_p=SELF_CONSISTENCY_TOP_P,
+                    num_return_sequences=n_samples,
+                )
+                if len(responses) != len(items) * n_samples or len(responses) != len(truncated):
+                    raise ValueError("generator returned the wrong number of sampled annotations")
+                for i, item in enumerate(items):
+                    if start + i < len(sampled):
+                        continue
+                    record = {key: item[key] for key in ("vid", "turn_id", "split", "examples")}
+                    if "annotation_format" in item:
+                        record["annotation_format"] = item["annotation_format"]
+                    offset = i * n_samples
+                    record["samples"] = [dict(response=responses[j], truncated=truncated[j])
+                                         for j in range(offset, offset + n_samples)]
+                    handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    sampled.append(record)
+                handle.flush()
+                print(f"sampled annotations for {len(sampled)}/{len(prompts)} turns", flush=True)
+
+    return [
+        [dict({key: value for key, value in row.items() if key != "samples"}, **row["samples"][i]) for row in sampled]
+        for i in range(n_samples)
+    ]
+
+
 def append_label_to_acs_text(acs_text, label):
     """Append the elicited label sentence to ACS text (Appendix E, 'Label in the text')."""
     base = str(acs_text or "").rstrip()
@@ -169,9 +239,9 @@ def sample_self_consistency(
     work,
     device,
     generator=None,
-    n_samples=5,
-    temperature=0.7,
-    top_p=0.95,
+    n_samples=SELF_CONSISTENCY_SAMPLES,
+    temperature=SELF_CONSISTENCY_TEMPERATURE,
+    top_p=SELF_CONSISTENCY_TOP_P,
     cache_file="cache.jsonl",
     splits=("test",),
 ):

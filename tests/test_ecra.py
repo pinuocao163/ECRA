@@ -1025,6 +1025,117 @@ class ConsensusAndSkipAgreements(unittest.TestCase):
 
 
 class PaperStrictAlignment(unittest.TestCase):
+    def test_proposal_sources_hold_the_gate_and_step_fixed(self):
+        cfg = small_config()
+        model = ECRA(cfg).eval()
+        batch = synthetic_batch(cfg, lengths=(4,))
+        fields = model.unpack(batch["cognitive"])
+        means = {name: fields[name].mean(dim=(0, 1)) for name in ("appraisal", "hints", "cues")}
+        with torch.no_grad():
+            states, stacked, _, base, _ = model.encode_with_aux(batch)
+            inputs = (states, stacked, base, model.classifier(base))
+            cognitive = batch["cognitive"]
+            valid = batch["valid"]
+            base_out = model.fuse_from_encoded(*inputs, cognitive, valid)
+            label_only = model.fuse_from_encoded(*inputs, cognitive, valid, proposal_field_means=means)
+            modalities_only = model.fuse_from_encoded(*inputs, cognitive, valid, modalities_only=True)
+            for output in (label_only, modalities_only):
+                self.assertTrue(torch.equal(output["admitted"], base_out["admitted"]))
+                self.assertTrue(torch.equal(output["eta"], base_out["eta"]))
+            self.assertTrue(torch.all(modalities_only["beta"][..., 3] == 0))
+
+            modified = cognitive.clone()
+            modified_fields = model.unpack(modified)
+            for name in means:
+                modified_fields[name].zero_()
+            changed_label_only = model.fuse_from_encoded(*inputs, modified, valid, proposal_field_means=means)
+            self.assertTrue(torch.equal(label_only["rel_logits"], changed_label_only["rel_logits"]))
+            modified.zero_()
+            changed_modalities_only = model.fuse_from_encoded(*inputs, modified, valid, modalities_only=True)
+            self.assertTrue(torch.equal(modalities_only["rel_logits"], changed_modalities_only["rel_logits"]))
+
+    def test_sampled_annotations_form_five_complete_resumable_sets(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        from ecra.cache import read_jsonl, write_jsonl
+        from ecra.generation import sample_annotation_sets
+
+        cfg = dict(small_config(), generation_batch_size=10)
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            prompts = directory / "prompts.jsonl"
+            write_jsonl(prompts, [dict(vid="d0", turn_id=i, split="train", examples=[], messages=[])
+                                  for i in range(3)])
+
+            def respond(tokenizer, model, items, config, device, **settings):
+                self.assertEqual(settings, dict(do_sample=True, temperature=0.7, top_p=0.95, num_return_sequences=5))
+                responses = torch.rand(len(items) * 5).tolist()
+                return [str(float(value)) for value in responses], [False] * len(responses)
+
+            with patch("ecra.generation.load_generator", return_value=(None, None)), patch("ecra.generation.respond", respond):
+                complete = sample_annotation_sets(cfg, prompts, directory, "cpu")
+                partial_file = directory / "sampled_responses.jsonl"
+                write_jsonl(partial_file, read_jsonl(partial_file)[:1])
+                resumed = sample_annotation_sets(cfg, prompts, directory, "cpu")
+            self.assertEqual(complete, resumed)
+            self.assertEqual(len(complete), 5)
+            for records in complete:
+                self.assertEqual([row["turn_id"] for row in records], [0, 1, 2])
+                self.assertTrue(all("samples" not in row for row in records))
+            self.assertEqual(len({records[0]["response"] for records in complete}), 5)
+
+    def test_proposal_route_closes_without_changing_admission_or_step(self):
+        cfg = dict(small_config(), use_admission=False, fusion_mode="no_trust_scaling")
+        model = ECRA(cfg).eval()
+        batch = synthetic_batch(cfg, lengths=(4,))
+        with torch.no_grad():
+            states, stacked, _, base, _ = model.encode_with_aux(batch)
+            logits = model.classifier(base)
+            inputs = (states, stacked, base, logits, batch["cognitive"], batch["valid"])
+            ordinary = model.fuse_from_encoded(*inputs)
+            constant = model.fuse_from_encoded(*inputs, proposal_reliability=(0.55, torch.zeros(4)))
+        self.assertTrue(torch.equal(ordinary["eta"], constant["eta"]))
+        self.assertTrue(torch.equal(ordinary["admitted"], constant["admitted"]))
+        self.assertFalse(torch.allclose(ordinary["rel_logits"], constant["rel_logits"]))
+
+    def test_selective_inference_matches_dense_and_skips_proposal_work(self):
+        from unittest.mock import patch
+
+        cfg = small_config()
+        model = ECRA(cfg).eval()
+        batch = synthetic_batch(cfg, lengths=(3,))
+        with torch.no_grad():
+            states, stacked, _, base, _ = model.encode_with_aux(batch)
+            logits = model.classifier(base)
+            prior = batch["cognitive"][..., :model.classes]
+            prior.zero_().scatter_(-1, logits.argmax(-1, keepdim=True), 1)
+            prior[0, 1] = prior[0, 1].roll(1)
+            inputs = (states, stacked, base, logits, batch["cognitive"], batch["valid"])
+            dense = model.fuse_from_encoded(*inputs)["logits"]
+            self.assertTrue(torch.allclose(dense, model.predict_fused_logits(*inputs), atol=1e-6))
+            model.skip_agreements = True
+            skipped = model.fuse_from_encoded(*inputs)["logits"]
+            with patch.object(model.psi, "forward", wraps=model.psi.forward) as proposed:
+                sparse = model.predict_fused_logits(*inputs, skip_agreements=True)
+            self.assertEqual(proposed.call_args.args[0].shape[0], 1)
+            self.assertTrue(torch.allclose(sparse, skipped, atol=1e-6))
+
+    def test_pooled_calibration_splits_by_valid_admission_and_agreement(self):
+        from ecra.consensus import pooled_calibration_by_group
+
+        cases = [(0, 0, 0, .9, True, True), (0, 1, 0, .8, True, True),
+                 (1, 1, 0, .7, False, True), (1, 0, 0, .6, False, True),
+                 (1, 1, 1, 0., False, False)]
+        rows = [dict(reference_prediction=b, llm_label=l, label=y, gamma=g, admitted=a, valid=v)
+                for b, l, y, g, a, v in cases]
+        report = pooled_calibration_by_group([rows, rows])
+        self.assertEqual(report["blocked_all"]["count"], 4)
+        self.assertEqual(report["admitted_all"]["accuracy_pct"], 50)
+        self.assertAlmostEqual(report["admitted_disagree"]["brier"], .64)
+        self.assertAlmostEqual(report["blocked_agree"]["ece_pct"], 70)
+        self.assertAlmostEqual(report["blocked_disagree"]["mean_gamma"], .6)
+
     def test_wf1_permutation_swaps_whole_dialogues_across_seeds(self):
         from ecra.consensus import paired_multiseed_cluster_bootstrap_wf1_diff
 
@@ -2010,7 +2121,7 @@ class PaperStrictAlignment(unittest.TestCase):
 
         def sweep(corpus, mode):
             levels = [
-                dict(level=f"L{i}", noise_scale=noise, corruption_rate=rate,
+                dict(level=f"L{i}", noise_scale=noise, corruption_rate=rate, p=100 - 4 * i, obs_delta_wf1=3.5 - i,
                      val_pred_delta_acc=-0.08 if (corpus, mode, i) ==
                      ("IEMOCAP", "checkpoint_full", 3) else 0.12, obs_delta_acc=0.10)
                 for i, (noise, rate) in enumerate(zip([0, .5, 1, 1.5, 2], [0, .1, .2, .35, .5]), 1)
@@ -2024,11 +2135,48 @@ class PaperStrictAlignment(unittest.TestCase):
         report = combine_degradation_reports(inputs)
         self.assertEqual(report["n_conditions"], 16)
         self.assertEqual(report["n_sign_correct"], 15)
+        fixed = report["corpora"]["IEMOCAP"]["logit_gate_only"]
+        self.assertEqual(fixed["p_cross_pct"], 86.0)
+        self.assertIsNone(fixed["p_cross_acc_pct"])
         errors = [row for row in report["conditions"] if row["sign_correct"] is False]
         self.assertEqual([(row["level"], row["wrong_choice_cost_acc_pp"]) for row in errors], [("L3", 0.1)])
         inputs["MELD"][1]["corruption_target"] = "non_cached"
         with self.assertRaises(ValueError):
             combine_degradation_reports(inputs)
+
+    def test_degradation_crossings_and_no_gold_forecast_use_paper_metrics(self):
+        from ecra.cli import combine_degradation_reports
+        from ecra.consensus import degradation_crossing_pct
+
+        levels = [dict(p=90.6, obs_delta_acc=0.18, obs_delta_wf1=0.23),
+                  dict(p=84.4, obs_delta_acc=-0.06, obs_delta_wf1=-0.03)]
+        self.assertAlmostEqual(degradation_crossing_pct(levels), 85.11538, places=5)
+        self.assertAlmostEqual(degradation_crossing_pct(levels, "obs_delta_acc"), 85.95, places=5)
+
+        def sweep(corpus, mode="logit_gate_only", target="non_gold", keep_noise=True, keep_cache=True):
+            rows = []
+            for i, (noise, rate) in enumerate(zip([0, .5, 1, 1.5, 2], [0, .1, .2, .35, .5]), 1):
+                forecast = -0.08 if corpus == "IEMOCAP" and target == "non_cached" and i == 3 else 0.12
+                rows.append(dict(level=f"L{i}", noise_scale=noise if keep_noise else 0, p=100 - 4 * i,
+                                 corruption_rate=rate if keep_cache else 0,
+                                 obs_delta_acc=0.10, val_pred_delta_acc=0.95 if i == 1 else forecast,
+                                 obs_delta_wf1=0.1 - (i - 1) * 0.03))
+            return dict(dataset=corpus, recompute_mode=mode, seeds=[42], perturbation_seeds=[2026],
+                        corruption_target=target, val_ceiling_pct=88.2, levels=rows)
+
+        corpora = ("IEMOCAP", "MELD")
+        joint = {name: [sweep(name), sweep(name, "checkpoint_full")] for name in corpora}
+        controls = {name: dict(recognizer_only=sweep(name, keep_cache=False), cache_only=sweep(name, keep_noise=False),
+                               no_gold=sweep(name, target="non_cached"),
+                               no_gold_layer_rerun=sweep(name, "checkpoint_full", "non_cached")) for name in corpora}
+        report = combine_degradation_reports(joint, controls)
+        self.assertEqual(report["n_conditions"], 16)
+        self.assertEqual(report["no_gold_layer_rerun_forecast"],
+                         dict(n_conditions=8, n_forecast_available=8, n_sign_correct=7))
+        rerun = report["controls"]["IEMOCAP"]["no_gold_layer_rerun"]
+        forecast = rerun["degraded_validation_forecast"]
+        self.assertAlmostEqual(forecast["mae_pp"], 0.06)
+        self.assertEqual(forecast["wrong_sign_levels"], ["L3"])
 
     def test_fixed_layer_cache_only_sweep_preserves_fused_predictions(self):
         from ecra.consensus import odds_and_lambda, recognizer_degradation_sweep

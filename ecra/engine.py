@@ -662,6 +662,77 @@ def _cache_encoded_batches(model, features, vids, config, cache, device):
     return encoded_batches, rows
 
 
+def _valid_training_annotation_fields(model, cache, train_vids):
+    training = [cache[vid]["cognitive"][cache[vid]["valid"].bool()] for vid in train_vids]
+    if not any(len(turns) for turns in training):
+        raise ValueError("valid training annotations are required to estimate field means")
+    return model.unpack(torch.cat(training))
+
+
+@torch.no_grad()
+def replay_reliability_routes(model, features, splits, config, cache, device):
+    """Cross the proposal and step inputs on an all-valid-turn fusion checkpoint."""
+    if (model.base_only or model.use_admission or model.skip_agreements or model.consensus_preserving
+            or model.fusion_mode != "no_trust_scaling" or not model.use_residual
+            or not model.use_support or not model.use_confidence or model.trust_mode != "default"):
+        raise ValueError("Table 19 requires the unfiltered SDT checkpoint with learned steps")
+    training_fields = _valid_training_annotation_fields(model, cache, splits["train"])
+    gamma = float(training_fields["gamma"].mean())
+    support = training_fields["support_fields"].mean(dim=0)
+    encoded, rows = _cache_encoded_batches(model, features, splits["test"], config, cache, device)
+    valid = np.asarray([row["valid"] for row in rows], dtype=bool)
+    if not valid.any():
+        raise ValueError("Table 19 requires valid test annotations to estimate the mean step")
+    mean_step = float(np.mean([row["eta"] for row in rows if row["valid"]]))
+    rel_constant = []
+    for batch in encoded:
+        out = model.fuse_from_encoded(
+            batch["states"], batch["stacked"], batch["h_base"], batch["base_logits"],
+            batch["cognitive"], batch["valid"], proposal_reliability=(gamma, support),
+        )
+        logits = out["rel_logits"].cpu().numpy()
+        rel_constant.extend(logits[b, t] for b, t in batch["positions"])
+
+    base = np.asarray([row["base_logits"] for row in rows])
+    proposal = np.asarray([row["rel_logits"] for row in rows])
+    eta = np.asarray([row["eta"] for row in rows])[:, None]
+    policies = {"signals_signals": rows}
+    for name, rel, step in (
+        ("signals_constant", proposal, mean_step),
+        ("constant_signals", np.asarray(rel_constant), eta),
+        ("constant_constant", np.asarray(rel_constant), mean_step),
+    ):
+        fused = ((1 - step) * base + step * rel).argmax(axis=-1)
+        policies[name] = [dict(row, prediction=int(pred) if valid[i] else row["reference_prediction"])
+                          for i, (row, pred) in enumerate(zip(rows, fused))]
+    return policies, dict(train_mean_gamma=gamma, train_mean_support=support.tolist(), mean_test_step=mean_step)
+
+
+@torch.no_grad()
+def replay_proposal_sources(model, features, splits, config, cache, device):
+    """Replay the three Table 22 proposals on the original admitted turns and steps."""
+    if (model.base_only or model.fusion_mode != "ecra" or model.skip_agreements or model.consensus_preserving
+            or not model.use_admission or model.admission_mode != "hard" or not model.use_residual
+            or not model.use_support or not model.use_confidence or not model.use_vad_hints
+            or model.trust_mode != "default"):
+        raise ValueError("Table 22 requires standard SDT + ECRA checkpoints")
+    training_fields = _valid_training_annotation_fields(model, cache, splits["train"])
+    means = {name: training_fields[name].mean(dim=0) for name in ("appraisal", "hints", "cues")}
+    encoded, rows = _cache_encoded_batches(model, features, splits["test"], config, cache, device)
+    policies = {"full_annotation": rows}
+    for name, control in (("label_only", {"proposal_field_means": means}), ("modalities_only", {"modalities_only": True})):
+        predictions = []
+        for batch in encoded:
+            output = model.fuse_from_encoded(
+                batch["states"], batch["stacked"], batch["h_base"], batch["base_logits"],
+                batch["cognitive"], batch["valid"], admitted_override=batch["admitted"], **control,
+            )
+            labels = output["logits"].argmax(dim=-1).cpu().tolist()
+            predictions.extend(labels[b][t] for b, t in batch["positions"])
+        policies[name] = [dict(row, prediction=pred) for row, pred in zip(rows, predictions)]
+    return policies, {name: mean.tolist() for name, mean in means.items()}
+
+
 @torch.no_grad()
 def evaluate_checkpoint_degradation_sweep(
     model,

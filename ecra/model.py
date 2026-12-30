@@ -323,7 +323,12 @@ class ECRA(nn.Module):
         valid,
         admitted_override=None,
         base_logits_override=None,
+        proposal_reliability=None,
+        proposal_field_means=None,
+        modalities_only=False,
     ):
+        if modalities_only and self.fusion_mode != "ecra":
+            raise ValueError("the modalities-only proposal requires the ECRA fusion layer")
         fields = self.unpack(cognitive)
         eff_base_logits = base_logits if base_logits_override is None else base_logits_override
         base_pred = eff_base_logits.argmax(dim=-1)
@@ -415,18 +420,28 @@ class ECRA(nn.Module):
                 fields=fields_eff,
             )
 
-        cognitive_in = torch.cat(
-            [
-                prior_eff,
-                appraisal_feat,
-                hints_feat,
-                gamma_feat.unsqueeze(-1),
-                support_feat,
-                cues_feat,
-            ],
-            dim=-1,
-        )
-        h_c = self.psi(cognitive_in)
+        proposal_prior, proposal_gamma, proposal_support, proposal_tau = prior_eff, gamma_feat, support_feat, tau
+        if proposal_reliability is not None:
+            mean_gamma, mean_support = proposal_reliability
+            proposal_prior = self._uniform_peak_prior(llm_label, max(mean_gamma, 1 / self.classes + 1e-6))
+            proposal_gamma = torch.full_like(gamma_feat, mean_gamma)
+            proposal_support = mean_support.to(support_feat).expand_as(support_feat)
+            proposal_rho = self.support(proposal_support)
+            proposal_tau = proposal_gamma * (1 - self.alpha_trust + self.alpha_trust * proposal_rho)
+
+        if proposal_field_means is not None:
+            appraisal_feat, hints_feat, cues_feat = (
+                proposal_field_means[name].to(value).expand_as(value)
+                for name, value in (("appraisal", appraisal_feat), ("hints", hints_feat), ("cues", cues_feat))
+            )
+        if modalities_only:
+            h_c = torch.zeros_like(h_base)
+        else:
+            cognitive_in = torch.cat(
+                [proposal_prior, appraisal_feat, hints_feat, proposal_gamma.unsqueeze(-1), proposal_support, cues_feat],
+                dim=-1,
+            )
+            h_c = self.psi(cognitive_in)
         beta = None
         if self.fusion_mode == "e2e_gate":
             proposal_features = [h_base, h_c]
@@ -436,12 +451,14 @@ class ECRA(nn.Module):
             h_rel = h_base + delta
         else:
             o = self.source_gate(torch.cat(states + [h_c], dim=-1))
-            b = self.hint_gate(
-                torch.cat([hints_feat, tau.unsqueeze(-1)], dim=-1)
-            ) + self.vad_gate(torch.cat([appraisal_feat, cues_feat], dim=-1))
+            if not modalities_only:
+                b = self.hint_gate(
+                    torch.cat([hints_feat, proposal_tau.unsqueeze(-1)], dim=-1)
+                ) + self.vad_gate(torch.cat([appraisal_feat, cues_feat], dim=-1))
+                o = o + b
             blocked = torch.zeros_like(o, dtype=torch.bool)
-            blocked[..., 3] = ~admitted
-            beta = torch.softmax((o + b).masked_fill(blocked, -math.inf), dim=-1)
+            blocked[..., 3] = True if modalities_only else ~admitted
+            beta = torch.softmax(o.masked_fill(blocked, -math.inf), dim=-1)
             h_rel = (
                 beta[..., :3].unsqueeze(-1) * stacked
             ).sum(dim=-2) + beta[..., 3:] * h_c
@@ -536,6 +553,27 @@ class ECRA(nn.Module):
         if beta is not None:
             result["beta"] = beta
         return result
+
+    def predict_fused_logits(self, states, stacked, h_base, base_logits, cognitive, valid, skip_agreements=False):
+        """Run the fusion head only on turns updated by a hard-admission inference policy."""
+        if self.admission_mode != "hard":
+            raise ValueError("selective inference requires hard admission")
+        fields = self.unpack(cognitive)
+        admitted, _ = self.admit(self.support(fields["support_fields"]), fields["gamma"], valid)
+        if skip_agreements or self.skip_agreements:
+            admitted = admitted & (base_logits.argmax(dim=-1) != fields["prior"].argmax(dim=-1))
+        indices = admitted.flatten().nonzero(as_tuple=True)[0]
+        if indices.numel() == 0:
+            return base_logits
+        selected_valid = valid.flatten().index_select(0, indices)
+        flat_logits = base_logits.flatten(0, 1)
+        fused = self.fuse_from_encoded(
+            [state.flatten(0, 1).index_select(0, indices) for state in states],
+            stacked.flatten(0, 1).index_select(0, indices), h_base.flatten(0, 1).index_select(0, indices),
+            flat_logits.index_select(0, indices), cognitive.flatten(0, 1).index_select(0, indices),
+            selected_valid, admitted_override=selected_valid,
+        )
+        return flat_logits.index_copy(0, indices, fused["logits"]).view_as(base_logits)
 
     def forward(self, batch, replay_admission=False):
         states, stacked, mu, h_base, aux = self.encode_with_aux(batch)

@@ -9,6 +9,7 @@ from sklearn.model_selection import KFold
 
 from .cache import (
     calibrate_records,
+    check_annotation_records,
     corrupt_cache_records,
     load_cache,
     read_jsonl,
@@ -29,6 +30,8 @@ from .consensus import (
     conditional_calibration_audit,
     consensus_breaking_breakdown,
     cross_corpus_break_even,
+    degradation_crossing_pct,
+    degradation_forecast_summary,
     disagreement_selection_diagnostics,
     evaluate_external_predictions,
     filter_replay_analysis,
@@ -47,8 +50,10 @@ from .consensus import (
     odds_and_lambda,
     paired_multiseed_cluster_bootstrap_metric_diff,
     paired_multiseed_cluster_bootstrap_wf1_diff,
+    paired_skip_agreement_gain,
     pooled_break_even_stats,
     pooled_breaking_condition_diagnostics,
+    pooled_calibration_by_group,
     pooled_corpus_agreement_harm_gap,
     pooled_disagreement_selection_diagnostics,
     pooled_margin_quartile_analysis,
@@ -63,19 +68,25 @@ from .consensus import (
     validate_cluster_ids,
 )
 from .data import (
-    LABELS, dialogue_split_index, load_config, load_features, make_splits,
+    LABELS, dialogue_split_index, load_config, load_features, make_loader, make_splits,
     prepare_m3ed_visual, replace_test_transcripts, speaker_name,
 )
 from .engine import (
     classification_metrics,
+    collect_predictions,
     evaluate,
     evaluate_appraisal_hint_permutation,
     evaluate_checkpoint_degradation_sweep,
     fit,
+    replay_proposal_sources,
+    replay_reliability_routes,
     run_causal_audit,
     select_admission_thresholds,
 )
-from .generation import generate_annotations, generate_mkfm_labels, sample_self_consistency
+from .generation import (
+    SELF_CONSISTENCY_SAMPLES, SELF_CONSISTENCY_TEMPERATURE, generate_annotations, generate_mkfm_labels,
+    sample_annotation_sets, sample_self_consistency,
+)
 from .model import ECRA
 from .retrieval import DualCueRetrieval, causal_context, make_messages
 
@@ -1129,6 +1140,7 @@ def command_replay(args, config):
     )
     by_emotion["all_emotions"]["macro_f1_delta"] = agg["macro_f1_skip_minus_ecra"]
     agg["agreement_skipping_by_emotion"] = by_emotion
+    agg["calibration_by_group"] = pooled_calibration_by_group(test_runs_all)
     if len(val_runs_all) == len(reports) and val_runs_all:
         pooled_val_ag = pooled_break_even_stats(val_runs_all, group="agree", admitted_only=True)
         mean_test_total = float(np.mean([len(rs) for rs in test_runs_all]))
@@ -1240,6 +1252,224 @@ def command_filter_replay(args, config):
         f"avoided {report['avoided_harms_pct']:.1f}% / blocked {report['blocked_turns_at_risk_pct']:.1f}%, "
         f"share {report['per_run']['all']['share']:.1f}% -> {report['per_run']['admitted']['share']:.1f}%"
     )
+
+
+def command_replay_reliability_routes(args, config):
+    """Table 19 uses the same unfiltered SDT checkpoints as Table 1."""
+    work = Path(args.work)
+    directory = work / (args.name or "ablations/all_records_xi")
+    splits = read_splits(work)
+    features = prepare_m3ed_visual(load_features(config["features"]), splits["train"], config)
+    cache = load_cache(work / (args.cache_file or "cache.jsonl"), features, config, splits=splits)
+    seeds = args.seeds or config["seeds"]
+    cases = {}
+    constants = {}
+    for seed in seeds:
+        state = torch.load(directory / str(seed) / "best.pt", map_location="cpu", weights_only=False)
+        run_config = state["config"]
+        if run_config["dataset"] != config["dataset"] or run_config.get("backbone", "sdt") != "sdt":
+            raise ValueError("Table 19 requires unfiltered SDT checkpoints for the requested corpus")
+        model = ECRA(run_config, base_only=state["base_only"]).to(args.device)
+        model.load_state_dict(state["state"])
+        policies, constants[seed] = replay_reliability_routes(model, features, splits, run_config, cache, args.device)
+        for name, rows in policies.items():
+            cases.setdefault(name, []).append(rows)
+        del model
+    comparisons = {}
+    for name, runs in cases.items():
+        stats = filter_replay_analysis(
+            runs, delta_gamma=config["confidence_threshold"], delta_rho=config["support_threshold"],
+            cluster_key=args.cluster_key or config["cluster_key"], coverages=(),
+            draws=args.bootstrap_draws, seed=config["seeds"][0], compute_wf1_contrasts=False,
+        )
+        gap = stats["contrasts"]["q on agreements, admitted - blocked"]
+        share = stats["per_run"]["admitted"]["share"]
+        comparisons[name] = dict(
+            agreement_gap=dict(estimate=gap["estimate"] if np.isfinite(gap["estimate"]) else None,
+                               ci95=gap["ci95"] if np.isfinite(gap["ci95"]).all() else None),
+            admitted_share_pct=share if np.isfinite(share) else None,
+            weighted_f1=stats["filter_and_skip"]["policies"]["admitted_fuse"]["weighted_f1"],
+        )
+    output = Path(args.output) if args.output else directory / "reliability_routes.json"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    report = dict(dataset=config["dataset"], seeds=seeds, constants_by_seed=constants, comparisons=comparisons)
+    output.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(f"wrote reliability route comparisons to {output}")
+
+
+def _load_sdt_audit_model(checkpoint, config, device, unfiltered=False):
+    state = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    cfg = state["config"]
+    expected_fusion = "no_trust_scaling" if unfiltered else "ecra"
+    if (state["base_only"] or cfg["dataset"] != config["dataset"] or cfg.get("backbone", "sdt") != "sdt"
+            or cfg.get("fusion_mode", "ecra") != expected_fusion or cfg.get("use_admission", True) == unfiltered
+            or cfg.get("skip_agreements") or cfg.get("consensus_preserving") or cfg.get("admission_mode", "hard") != "hard"
+            or cfg.get("trust_mode", "default") != "default"
+            or not all(cfg.get(key, True) for key in ("use_residual", "use_confidence", "use_support", "use_vad_hints"))):
+        raise ValueError(f"{checkpoint} must be a matching SDT checkpoint with {expected_fusion} fusion")
+    model = ECRA(cfg).to(device)
+    model.load_state_dict(state["state"])
+    return model, cfg
+
+
+def command_replay_proposal_sources(args, config):
+    work = Path(args.work)
+    directory = work / (args.name or "runs")
+    splits = read_splits(work)
+    features = prepare_m3ed_visual(load_features(config["features"]), splits["train"], config)
+    cache = load_cache(work / (args.cache_file or "cache.jsonl"), features, config, splits=splits)
+    seeds = args.seeds or config["seeds"]
+    cases = {}
+    means = {}
+    for seed in seeds:
+        model, cfg = _load_sdt_audit_model(directory / str(seed) / "best.pt", config, args.device)
+        runs, means[seed] = replay_proposal_sources(model, features, splits, cfg, cache, args.device)
+        for name, rows in runs.items():
+            cases.setdefault(name, []).append(rows)
+        del model
+
+    comparisons = {}
+    for name, runs in cases.items():
+        agree = pooled_break_even_stats(runs, group="agree")
+        disagree = pooled_break_even_stats(runs, group="disagree")
+        comparisons[name] = dict(
+            disagreement_repair_rate_pct=disagree["repair_rate"],
+            disagreement_harm_rate_pct=disagree["harm_rate"], agreement_harm_rate_pct=agree["harm_rate"],
+            skip_gain_wf1=paired_skip_agreement_gain(runs, args.cluster_key or config["cluster_key"],
+                                                     args.bootstrap_draws, config["seeds"][0]),
+        )
+    output = Path(args.output) if args.output else directory / "proposal_sources.json"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    report = dict(dataset=config["dataset"], seeds=seeds, training_field_means_by_seed=means, comparisons=comparisons)
+    output.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(f"wrote proposal source comparisons to {output}")
+
+
+def command_sample_annotation_sets(args, config):
+    work = Path(args.work)
+    destination = work / "annotation_sets"
+    splits = read_splits(work)
+    features = load_features(config["features"])
+    prompts_path = work / "prompts.jsonl"
+    prompts = read_jsonl(prompts_path)
+    check_annotation_records(prompts, features, splits)
+    expected_turns = sum(len(features["labels"][vid]) for vids in splits.values() for vid in vids)
+    if len(prompts) != expected_turns:
+        raise ValueError("annotation sampling requires all train, validation, and test prompts")
+    generator = args.generator or config["generator"]
+    if args.generator is None and (work / "generation.json").exists():
+        generator = json.loads((work / "generation.json").read_text(encoding="utf-8"))["generator"]
+    destination.mkdir(parents=True, exist_ok=True)
+    sets = sample_annotation_sets(config, prompts_path, destination, args.device, generator, seed=args.sample_seed)
+    for i, records in enumerate(sets, start=1):
+        sample_dir = destination / f"sample_{i}"
+        sample_dir.mkdir(exist_ok=True)
+        write_jsonl(sample_dir / "raw_cache.jsonl", records)
+        _calibrate_work(features, splits, config, sample_dir)
+
+
+def command_replay_annotation_sets(args, config):
+    work = Path(args.work)
+    directory = work / (args.name or "runs")
+    destination = work / "annotation_sets"
+    splits = read_splits(work)
+    features = prepare_m3ed_visual(load_features(config["features"]), splits["train"], config)
+    seeds = args.seeds or config["seeds"]
+    cluster_key = args.cluster_key or config["cluster_key"]
+    greedy_path = work / (args.cache_file or "cache.jsonl")
+    greedy_labels = {
+        (row["vid"], row["turn_id"]): row["label"] for row in read_jsonl(greedy_path)
+        if row["valid"] and row["vid"] in splits["test"]
+    }
+    caches = {"greedy": greedy_path, **{f"sample_{i}": destination / f"sample_{i}" / "cache.jsonl"
+                                      for i in range(1, SELF_CONSISTENCY_SAMPLES + 1)}}
+    test_vids = set(splits["test"])
+    expected_turns = sum(len(features["labels"][vid]) for vids in splits.values() for vid in vids)
+    for path in caches.values():
+        if not path.is_file():
+            raise FileNotFoundError(f"missing {path}; run sample-annotation-sets to prepare sampled caches")
+    reports = {}
+    for name, path in caches.items():
+        records = read_jsonl(path)
+        if len(records) != expected_turns:
+            raise ValueError(f"{path} must cover all train, validation, and test turns")
+        cache = load_cache(path, features, config, splits=splits)
+        same_labels = [rec["label"] == greedy_labels[(rec["vid"], rec["turn_id"])] for rec in records
+                       if rec["valid"] and rec["vid"] in test_vids and (rec["vid"], rec["turn_id"]) in greedy_labels]
+        unfiltered_runs, ecra_runs = [], []
+        for seed in seeds:
+            for checkpoint, unfiltered, runs in (
+                (work / "ablations/all_records_xi" / str(seed) / "best.pt", True, unfiltered_runs),
+                (directory / str(seed) / "best.pt", False, ecra_runs),
+            ):
+                model, cfg = _load_sdt_audit_model(checkpoint, config, args.device, unfiltered=unfiltered)
+                loader = make_loader(features, splits["test"], cfg, cache)
+                runs.append(collect_predictions(model, loader, args.device))
+                del model
+        stats = filter_replay_analysis(
+            unfiltered_runs, delta_gamma=config["confidence_threshold"], delta_rho=config["support_threshold"],
+            cluster_key=cluster_key, coverages=(), draws=args.bootstrap_draws, seed=config["seeds"][0],
+            compute_wf1_contrasts=False,
+        )
+        rise = stats["contrasts"]["share, admitted - all"]
+        reports[name] = dict(
+            same_label_pct=100 * float(np.mean(same_labels)) if name != "greedy" and same_labels else None,
+            same_label_common_turns=len(same_labels) if name != "greedy" else None,
+            share_rise_pp=rise["estimate"] if np.isfinite(rise["estimate"]) else None,
+            share_rise_ci95=rise["ci95"] if np.isfinite(rise["ci95"]).all() else None,
+            skip_gain_wf1=paired_skip_agreement_gain(ecra_runs, cluster_key, args.bootstrap_draws, config["seeds"][0]),
+        )
+
+    greedy = reports.pop("greedy")
+    means, minima = {}, {}
+    for metric in ("same_label_pct", "share_rise_pp", "skip_gain_wf1"):
+        values = {name: row[metric]["mean"] if metric == "skip_gain_wf1" else row[metric] for name, row in reports.items()}
+        if any(value is None for value in values.values()):
+            means[metric] = minima[metric] = None
+            continue
+        lowest = min(values, key=values.__getitem__)
+        means[metric] = float(np.mean(list(values.values())))
+        minima[metric] = dict(sample=lowest, value=values[lowest])
+    report = dict(dataset=config["dataset"], seeds=seeds, greedy=greedy, sampled=reports,
+                  sampled_mean=means, sampled_lowest=minima)
+    output = Path(args.output) if args.output else destination / "annotation_stability.json"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(f"wrote annotation-set stability to {output}")
+
+
+def command_benchmark_cost(args, config):
+    from .benchmark import benchmark_offline, benchmark_recognizer_and_fusion
+
+    if not args.checkpoint:
+        raise ValueError("benchmark-cost requires --checkpoint with a trained SDT + ECRA model")
+    work = Path(args.work)
+    splits = read_splits(work)
+    state = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+    if state["config"]["dataset"] != config["dataset"]:
+        raise ValueError("benchmark checkpoint and feature configuration must use the same corpus")
+    config = dict(state["config"], **{key: config[key] for key in LOCAL_PATHS})
+    if state["base_only"] or config.get("backbone", "sdt") != "sdt" or config.get("fusion_mode", "ecra") != "ecra":
+        raise ValueError("Table 21 requires a default SDT + ECRA checkpoint")
+    features = prepare_m3ed_visual(load_features(config["features"]), splits["train"], config)
+    generator = args.generator or config["generator"]
+    if args.generator is None and (work / "generation.json").exists():
+        generator = json.loads((work / "generation.json").read_text(encoding="utf-8"))["generator"]
+    stages = benchmark_offline(features, splits, config, read_jsonl(work / "prompts.jsonl"), args.device, generator)
+    if torch.device(args.device).type == "cuda":
+        torch.cuda.empty_cache()
+    cache = load_cache(work / (args.cache_file or "cache.jsonl"), features, config, splits=splits)
+    model = ECRA(config).to(args.device)
+    model.load_state_dict(state["state"])
+    stages.update(benchmark_recognizer_and_fusion(model, features, splits["test"], config, cache, args.device))
+    device = torch.device(args.device)
+    report = dict(dataset=config["dataset"], checkpoint=str(args.checkpoint), generator=str(generator),
+                  device=str(device), gpu=torch.cuda.get_device_name(device) if device.type == "cuda" else None,
+                  stages=stages)
+    output = Path(args.output) if args.output else work / "cost_by_stage.json"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(f"wrote stage costs to {output}")
 
 
 def command_permute_fields(args, config):
@@ -1359,7 +1589,7 @@ def command_sweep(args, config):
             raise FileNotFoundError(f"val_predictions.jsonl required for sweep in {path}")
         val_runs_all.append(read_jsonl(val_path))
 
-    # Pool validation counts across the matched seeds for Table 11.
+    # Pool the clean validation counts for the Appendix C forecasts.
     validate_cluster_ids(val_runs_all, cluster_key)
     pooled_val_ag = pooled_break_even_stats(val_runs_all, group="agree", admitted_only=True)
     val_be_ci = validation_breakeven_ci(
@@ -1505,38 +1735,12 @@ def command_sweep(args, config):
             )
         agg_levels.append(entry_agg)
 
-    p_cross = None
-    for a, b in zip(agg_levels, agg_levels[1:]):
-        if ((a["obs_delta_acc"] >= 0 >= b["obs_delta_acc"]) and (a["obs_delta_acc"] > 0 or b["obs_delta_acc"] < 0)) or (
-            (a["obs_delta_acc"] <= 0 <= b["obs_delta_acc"]) and (a["obs_delta_acc"] < 0 or b["obs_delta_acc"] > 0)
-        ):
-            denom = b["obs_delta_acc"] - a["obs_delta_acc"]
-            t = -a["obs_delta_acc"] / denom if abs(denom) > 1e-12 else 0.5
-            p_cross = float(a["p"] + t * (b["p"] - a["p"]))
-            break
-
-    forecast_errors = [
-        abs(e["val_pred_delta_acc"] - e["obs_delta_acc"])
-        for e in agg_levels if e["val_pred_delta_acc"] is not None
-    ]
-    wrong_sign_levels = [
-        e["level"]
-        for e in agg_levels
-        if e["val_pred_delta_acc"] is not None
-        and (e["val_pred_delta_acc"] > 1e-12) != (e["obs_delta_acc"] > 1e-12)
-    ]
-    sign_correct = len(forecast_errors) - len(wrong_sign_levels)
     degraded_levels = [
         e for e in agg_levels
-        if (e["noise_scale"] > 0 or e["corruption_rate"] > 0) and e["val_pred_delta_acc"] is not None
+        if e["noise_scale"] > 0 or e["corruption_rate"] > 0
     ]
-    degraded_wrong_sign_levels = [
-        e["level"]
-        for e in degraded_levels
-        if (e["val_pred_delta_acc"] > 1e-12) != (e["obs_delta_acc"] > 1e-12)
-    ]
-    degraded_sign_correct = len(degraded_levels) - len(degraded_wrong_sign_levels)
-    mae = float(np.mean(forecast_errors)) if forecast_errors else None
+    forecast_summary = degradation_forecast_summary(agg_levels)
+    degraded_summary = degradation_forecast_summary(degraded_levels)
     risk_levels = [e["validation_policy_risk"] for e in agg_levels if "validation_policy_risk" in e]
     max_risk = None
     if risk_levels:
@@ -1562,20 +1766,26 @@ def command_sweep(args, config):
             val_ceiling_pct=pooled_val_ag["ceiling"],
             val_pooled_agreements=pooled_val_ag,
             val_breakeven_ci95=val_be_ci["ci95"] if val_be_ci is not None else None,
-            p_cross_pct=p_cross,
-            mae_pp=mae,
-            val_mae_pp=mae,
-            sign_correct=sign_correct,
-            val_sign_correct=sign_correct,
-            wrong_sign_levels=wrong_sign_levels,
-            degraded_sign_correct=degraded_sign_correct,
-            degraded_wrong_sign_levels=degraded_wrong_sign_levels,
+            p_cross_pct=degradation_crossing_pct(agg_levels),
+            p_cross_acc_pct=degradation_crossing_pct(agg_levels, "obs_delta_acc"),
+            mae_pp=forecast_summary["mae_pp"],
+            val_mae_pp=forecast_summary["mae_pp"],
+            sign_correct=forecast_summary["sign_correct"],
+            val_sign_correct=forecast_summary["sign_correct"],
+            wrong_sign_levels=forecast_summary["wrong_sign_levels"],
+            degraded_sign_correct=degraded_summary["sign_correct"],
+            degraded_wrong_sign_levels=degraded_summary["wrong_sign_levels"],
+            degraded_validation_forecast=degraded_summary,
             max_validation_policy_risk=max_risk,
             levels=agg_levels,
         ),
     )
-    filename = "crossover_layer_rerun.json" if use_checkpoint else "crossover_sweep.json"
+    if payload["summary"]["corruption_target"] == "non_cached":
+        filename = "sweep_no_gold_layer_rerun.json" if use_checkpoint else "sweep_no_gold.json"
+    else:
+        filename = "crossover_layer_rerun.json" if use_checkpoint else "crossover_sweep.json"
     out_path = Path(args.output) if getattr(args, "output", None) else directory / filename
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     print(
         f"wrote crossover sweep ({payload['summary']['recompute_mode']}) "
@@ -1596,25 +1806,39 @@ def read_named_prediction_runs(entries, option, split="test"):
     return runs
 
 
-def combine_degradation_reports(corpus_reports):
-    """Combine the jointly degraded conditions in Tables 4 and 12."""
-    expected_grid = [(0, 0), (0.5, 0.10), (1, 0.20), (1.5, 0.35), (2, 0.50)]
+_JOINT_DEGRADATION_GRID = ((0, 0), (0.5, 0.10), (1, 0.20), (1.5, 0.35), (2, 0.50))
+_DEGRADATION_CONTROLS = {
+    "recognizer_only": ("sweep_rec_only.json", "logit_gate_only", "non_gold",
+                        tuple((noise, 0) for noise, _ in _JOINT_DEGRADATION_GRID)),
+    "cache_only": ("sweep_cache_only.json", "logit_gate_only", "non_gold",
+                   tuple((0, rate) for _, rate in _JOINT_DEGRADATION_GRID)),
+    "no_gold": ("sweep_no_gold.json", "logit_gate_only", "non_cached", _JOINT_DEGRADATION_GRID),
+    "no_gold_layer_rerun": ("sweep_no_gold_layer_rerun.json", "checkpoint_full", "non_cached", _JOINT_DEGRADATION_GRID),
+}
+
+
+def _degradation_report_entry(report, reference, corpus, mode, target, grid):
+    if report["seeds"] != reference["seeds"] or report["perturbation_seeds"] != reference["perturbation_seeds"]:
+        raise ValueError(f"{corpus}: the sweeps must use the same model and perturbation seeds")
+    levels = report["levels"]
+    actual_grid = tuple((row["noise_scale"], row["corruption_rate"]) for row in levels)
+    if (report["dataset"] != corpus or report["recompute_mode"] != mode or report["corruption_target"] != target
+            or actual_grid != grid or [row["level"] for row in levels] != ["L1", "L2", "L3", "L4", "L5"]):
+        raise ValueError(f"{corpus}: expected the five paper levels for {mode} with {target} corruption")
+    return dict(val_ceiling_pct=report["val_ceiling_pct"], p_cross_pct=degradation_crossing_pct(levels),
+                p_cross_acc_pct=degradation_crossing_pct(levels, "obs_delta_acc"),
+                degraded_validation_forecast=degradation_forecast_summary(levels[1:]), levels=levels)
+
+
+def combine_degradation_reports(corpus_reports, control_reports=None):
+    """Combine the joint sweeps in Table 10 and the channel controls in Table 11."""
     by_corpus, cases = {}, []
     for corpus in ("IEMOCAP", "MELD"):
         fixed, rerun = corpus_reports[corpus]
         by_corpus[corpus] = {}
-        if fixed["seeds"] != rerun["seeds"] or fixed["perturbation_seeds"] != rerun["perturbation_seeds"]:
-            raise ValueError(f"{corpus}: the two sweeps must use the same model and perturbation seeds")
         for report, mode in ((fixed, "logit_gate_only"), (rerun, "checkpoint_full")):
-            grid = [(row["noise_scale"], row["corruption_rate"]) for row in report["levels"]]
-            names = [row["level"] for row in report["levels"]]
-            if (report["dataset"] != corpus or report["recompute_mode"] != mode
-                    or report["corruption_target"] != "non_gold" or grid != expected_grid
-                    or names != ["L1", "L2", "L3", "L4", "L5"]):
-                raise ValueError(f"{corpus}: expected the five paper levels for the {mode} sweep")
-            by_corpus[corpus][mode] = dict(
-                val_ceiling_pct=report["val_ceiling_pct"], p_cross_pct=report["p_cross_pct"],
-                levels=report["levels"],
+            by_corpus[corpus][mode] = _degradation_report_entry(
+                report, fixed, corpus, mode, "non_gold", _JOINT_DEGRADATION_GRID,
             )
             for row in report["levels"][1:]:
                 forecast = row["val_pred_delta_acc"]
@@ -1623,9 +1847,39 @@ def combine_degradation_reports(corpus_reports):
                 cases.append(dict(corpus=corpus, mode=mode, level=row["level"], sign_correct=sign_correct,
                                   forecast_delta_acc=forecast, observed_delta_acc=observed,
                                   wrong_choice_cost_acc_pp=abs(observed) if sign_correct is False else None))
-    return dict(corpora=by_corpus, conditions=cases, n_conditions=len(cases),
-                n_forecast_available=sum(row["sign_correct"] is not None for row in cases),
-                n_sign_correct=sum(row["sign_correct"] is True for row in cases))
+    result = dict(corpora=by_corpus, conditions=cases, n_conditions=len(cases),
+                  n_forecast_available=sum(row["sign_correct"] is not None for row in cases),
+                  n_sign_correct=sum(row["sign_correct"] is True for row in cases))
+    if control_reports is not None:
+        controls = {
+            corpus: {
+                name: _degradation_report_entry(reports[name], corpus_reports[corpus][0], corpus, mode, target, grid)
+                for name, (_, mode, target, grid) in _DEGRADATION_CONTROLS.items()
+            }
+            for corpus, reports in control_reports.items()
+        }
+        rerun_stats = [controls[corpus]["no_gold_layer_rerun"]["degraded_validation_forecast"] for corpus in by_corpus]
+        result["controls"] = controls
+        result["no_gold_layer_rerun_forecast"] = dict(
+            n_conditions=4 * len(by_corpus),
+            n_forecast_available=sum(stats["n_forecast_available"] for stats in rerun_stats),
+            n_sign_correct=sum(stats["sign_correct"] for stats in rerun_stats),
+        )
+    return result
+
+
+def _read_deployment_reports(entries, option, corpora):
+    reports = {}
+    for entry in entries or ():
+        corpus, sep, filename = entry.partition("=")
+        corpus = corpus.upper()
+        if not sep or not filename or corpus not in corpora or corpus in reports:
+            raise ValueError(f"use one {option} CORPUS=REPORT per IEMOCAP or MELD report")
+        report = json.loads(Path(filename).read_text(encoding="utf-8"))
+        if report.get("dataset", corpus) != corpus:
+            raise ValueError(f"{filename} does not contain a {corpus} report")
+        reports[corpus] = report
+    return reports
 
 
 def command_summarize_degradation(args, config):
@@ -1643,7 +1897,35 @@ def command_summarize_degradation(args, config):
                  for name in ("crossover_sweep.json", "crossover_layer_rerun.json")]
         for corpus, directory in directories.items()
     }
-    result = combine_degradation_reports(reports)
+    controls = None
+    if getattr(args, "include_degradation_controls", False):
+        controls = {
+            corpus: {name: json.loads((directory / filename).read_text(encoding="utf-8"))["summary"]
+                     for name, (filename, _, _, _) in _DEGRADATION_CONTROLS.items()}
+            for corpus, directory in directories.items()
+        }
+    result = combine_degradation_reports(reports, controls)
+    asr = _read_deployment_reports(getattr(args, "asr_report", None), "--asr-report", directories)
+    mkfm = _read_deployment_reports(getattr(args, "mkfm_report", None), "--mkfm-report", directories)
+    if asr or mkfm:
+        deployment = {}
+        for corpus, report in asr.items():
+            gain = report["skip_minus_ecra_wf1"]
+            agreement = report["agreements"]
+            deployment.setdefault(corpus, {})["ASR"] = dict(
+                p=agreement["ref_acc"], correct_agreements=agreement["ref_ok"], wrong_agreements=agreement["ref_err"],
+                val_pred_delta_acc=report["forecast_using_asr_reference_accuracy"]["pred_delta_acc"],
+                obs_delta_acc=report["observed_delta_acc"], obs_delta_wf1=gain["mean"],
+                obs_delta_wf1_ci95=[gain["ci_low"], gain["ci_high"]], wer_pct=report["transcript_quality"]["wer_pct"],
+            )
+        for corpus, report in mkfm.items():
+            gain = report["skip_minus_default_ci"]
+            deployment.setdefault(corpus, {})["MKFM+ACS"] = dict(
+                p=report["agree_ref_acc_pct"], p_star_pct=report["agree_ceiling_pct"],
+                val_pred_delta_acc=report["forecast_delta_acc"], obs_delta_acc=report["observed_delta_acc"],
+                obs_delta_wf1=report["delta_wf1"], obs_delta_wf1_ci95=[gain["ci_low"], gain["ci_high"]],
+            )
+        result["deployment"] = deployment
     output = Path(args.output) if args.output else Path(args.work) / "degradation_summary.json"
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(result, indent=2), encoding="utf-8")
@@ -1914,6 +2196,7 @@ def command_asr_replay(args, config):
     if not args.asr_features or config["dataset"] not in ("IEMOCAP", "MELD"):
         raise ValueError("asr-replay requires --asr-features and an IEMOCAP or MELD config")
     work = Path(args.work)
+    splits = read_splits(work)
     directory = run_directory(args)
     runs = sorted(p.parent for p in directory.glob("*/best.pt"))
     if not runs:
@@ -1980,6 +2263,7 @@ def command_asr_replay(args, config):
     count = agreements["count"]
     val_asr_agreements = pooled_break_even_stats(val_asr_runs) if val_asr_runs else None
     result = dict(
+        dataset=config["dataset"],
         transcript_quality=wer,
         val_transcript_quality=val_wer,
         agreements=agreements,
@@ -2002,6 +2286,7 @@ def command_asr_replay(args, config):
         ),
     )
     output = Path(args.output) if args.output else destination / "asr_replay.json"
+    output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(f"wrote ASR replay to {output}")
 
@@ -2025,6 +2310,7 @@ def command_eval_external(args, config):
         filter_score_key=getattr(args, "filter_score_key", None),
         filter_coverage=getattr(args, "filter_coverage", 0.40),
     )
+    report["dataset"] = config["dataset"]
     out_path = Path(args.output) if getattr(args, "output", None) else directory / "external_consensus_summary.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -2058,6 +2344,11 @@ COMMANDS = {
     "select-thresholds": command_select_thresholds,
     "replay": command_replay,
     "filter-replay": command_filter_replay,
+    "replay-reliability-routes": command_replay_reliability_routes,
+    "replay-proposal-sources": command_replay_proposal_sources,
+    "sample-annotation-sets": command_sample_annotation_sets,
+    "replay-annotation-sets": command_replay_annotation_sets,
+    "benchmark-cost": command_benchmark_cost,
     "permute-fields": command_permute_fields,
     "sweep": command_sweep,
     "summarize-degradation": command_summarize_degradation,
@@ -2099,8 +2390,9 @@ def main():
     parser.add_argument("--split", default="test", choices=["train", "val", "test"])
     parser.add_argument("--cluster-key")
     parser.add_argument("--bootstrap-draws", type=int, default=10000)
-    parser.add_argument("--sc-samples", type=int, default=5)
-    parser.add_argument("--sc-temperature", type=float, default=0.7)
+    parser.add_argument("--sc-samples", type=int, default=SELF_CONSISTENCY_SAMPLES)
+    parser.add_argument("--sc-temperature", type=float, default=SELF_CONSISTENCY_TEMPERATURE)
+    parser.add_argument("--sample-seed", type=int, default=2026, help="generation seed for sample-annotation-sets")
     parser.add_argument("--max-dialogues", type=int)
     parser.add_argument(
         "--prompt-variant", default="original", choices=["original", "no_av", "reordered"]
@@ -2139,6 +2431,10 @@ def main():
     parser.add_argument("--filter-score-key")
     parser.add_argument("--llm-run", action="append", help="NAME=RUN_DIRECTORY for compare-llms")
     parser.add_argument("--corpus-run", action="append", help="NAME=RUN_DIRECTORY for cross-corpus comparisons")
+    parser.add_argument("--include-degradation-controls", action="store_true",
+                        help="include the four Table 11 control sweeps in summarize-degradation")
+    parser.add_argument("--asr-report", action="append", help="CORPUS=PATH to an asr-replay report for Table 10")
+    parser.add_argument("--mkfm-report", action="append", help="CORPUS=PATH to an eval-external report for Table 10")
     parser.add_argument("--baseline-run", action="append", help="NAME=RUN_DIRECTORY for compare-baselines")
     parser.add_argument("--asr-features", help="Whisper transcripts and their text features for asr-replay")
     parser.add_argument("--baseline-llm", default="Qwen2.5-1.5B")

@@ -48,6 +48,34 @@ def _safe_logit(p):
     return np.log(p) - np.log1p(-p)
 
 
+def pooled_calibration_by_group(runs):
+    """Table 20 evaluates calibrated confidence on valid annotations by fusion group."""
+    groups = {name: [] for name in (
+        "admitted_all", "admitted_agree", "admitted_disagree",
+        "blocked_all", "blocked_agree", "blocked_disagree",
+    )}
+    for rows in runs:
+        for row in rows:
+            llm_label = row.get("llm_label")
+            if not row.get("valid", True) or llm_label is None or llm_label < 0 or row.get("gamma") is None:
+                continue
+            admission = "admitted" if row.get("admitted", False) else "blocked"
+            agreement = "agree" if row["reference_prediction"] == llm_label else "disagree"
+            record = (float(row["gamma"]), llm_label == row["label"])
+            groups[f"{admission}_all"].append(record)
+            groups[f"{admission}_{agreement}"].append(record)
+    report = {}
+    for group, records in groups.items():
+        entry = dict(count=len(records), count_per_run=len(records) / max(len(runs), 1),
+                     accuracy_pct=None, mean_gamma=None, ece_pct=None, brier=None)
+        if records:
+            gamma, correct = np.asarray(records).T
+            entry.update(accuracy_pct=100 * float(correct.mean()), mean_gamma=float(gamma.mean()),
+                         ece_pct=_ece_10bin(gamma, correct), brier=float(np.mean((gamma - correct) ** 2)))
+        report[group] = entry
+    return report
+
+
 def validate_cluster_ids(runs, cluster_key):
     """Keep each dialogue in the same resampling cluster across all seeds."""
     clusters_by_dialogue = {}
@@ -596,6 +624,7 @@ def filter_replay_analysis(
     coverages=(1.0, 0.8, 0.6, 0.2),
     draws=10000,
     seed=42,
+    compute_wf1_contrasts=True,
 ):
     """Replay ECRA reliability thresholds and coverage sweeps on unfiltered checkpoints.
 
@@ -624,7 +653,8 @@ def filter_replay_analysis(
         cluster_index = np.asarray([position[str(row[cluster_key])] for row in rows], dtype=int)
         for i, (name, update) in enumerate(zip(names, (valid, valid & disagree, passes, passes & disagree))):
             preds = np.where(update, fused, base)
-            policy_predictions[name].append(preds.tolist())
+            if compute_wf1_contrasts:
+                policy_predictions[name].append(preds.tolist())
             policy_scores[name].append((100 * update.mean(), _wf1(gold, preds)))
             np.add.at(policy_counts[:, i, 0], cluster_index, (base != gold) & (preds == gold))
             np.add.at(policy_counts[:, i, 1], cluster_index, (base == gold) & (preds != gold))
@@ -787,10 +817,11 @@ def filter_replay_analysis(
             estimate=float(net_points[a] - net_points[b]),
             ci95=_interval(net_draws[:, a] - net_draws[:, b]),
         )
-        wf1_contrasts[name] = paired_multiseed_cluster_bootstrap_wf1_diff(
-            comparison_runs[names[a]], policy_predictions[names[b]],
-            cluster_key=cluster_key, n_draws=draws, seed=seed,
-        )
+        if compute_wf1_contrasts:
+            wf1_contrasts[name] = paired_multiseed_cluster_bootstrap_wf1_diff(
+                comparison_runs[names[a]], policy_predictions[names[b]],
+                cluster_key=cluster_key, n_draws=draws, seed=seed,
+            )
     separate_gains = net_points[1] + net_points[2] - 2 * net_points[0]
     combined_gain = net_points[3] - net_points[0]
 
@@ -3058,6 +3089,28 @@ def _evidence_aligned_replacement_label(
     return int(rng.choice(candidates))
 
 
+def degradation_crossing_pct(levels, metric="obs_delta_wf1"):
+    """Interpolate in test agreement accuracy where the observed gain crosses zero."""
+    for left, right in zip(levels, levels[1:]):
+        a, b = left.get(metric), right.get(metric)
+        if a is None or b is None or not np.isfinite([a, b]).all():
+            continue
+        if a != b and (a <= 0 <= b or b <= 0 <= a):
+            fraction = -a / (b - a)
+            return float(left["p"] + fraction * (right["p"] - left["p"]))
+    return None
+
+
+def degradation_forecast_summary(levels):
+    """Evaluate the accuracy forecast on levels with an available validation estimate."""
+    evaluated = [level for level in levels if level.get("val_pred_delta_acc") is not None]
+    errors = [abs(level["val_pred_delta_acc"] - level["obs_delta_acc"]) for level in evaluated]
+    wrong_sign = [level["level"] for level in evaluated
+                  if (level["val_pred_delta_acc"] > 1e-12) != (level["obs_delta_acc"] > 1e-12)]
+    return dict(n_forecast_available=len(evaluated), sign_correct=len(evaluated) - len(wrong_sign),
+                wrong_sign_levels=wrong_sign, mae_pp=float(np.mean(errors)) if errors else None)
+
+
 def recognizer_degradation_sweep(
     rows,
     val_agree_stats,
@@ -3310,20 +3363,11 @@ def recognizer_degradation_sweep(
         if validation_draws is not None:
             validation_draws[level_name] = level_val_preds
 
-    p_cross = None
-    for a, b in zip(levels, levels[1:]):
-        if ((a["obs_delta_acc"] >= 0 >= b["obs_delta_acc"]) and (a["obs_delta_acc"] > 0 or b["obs_delta_acc"] < 0)) or (
-            (a["obs_delta_acc"] <= 0 <= b["obs_delta_acc"]) and (a["obs_delta_acc"] < 0 or b["obs_delta_acc"] > 0)
-        ):
-            denom = b["obs_delta_acc"] - a["obs_delta_acc"]
-            t = -a["obs_delta_acc"] / denom if abs(denom) > 1e-12 else 0.5
-            p_cross = float(a["p"] + t * (b["p"] - a["p"]))
-            break
-
     result = dict(
         recompute_mode=recompute_mode,
         val_ceiling_pct=p_star_val,
-        p_cross_pct=p_cross,
+        p_cross_pct=degradation_crossing_pct(levels),
+        p_cross_acc_pct=degradation_crossing_pct(levels, "obs_delta_acc"),
         total_levels=len(levels),
         n_draws=len(perturbation_seeds),
         perturbation_seeds=list(perturbation_seeds),
@@ -3331,6 +3375,8 @@ def recognizer_degradation_sweep(
         levels=levels,
     )
     if has_val:
+        degraded = [level for level in levels if level["noise_scale"] > 0 or level["corruption_rate"] > 0]
+        result["degraded_validation_forecast"] = degradation_forecast_summary(degraded)
         result["val_sign_correct"] = val_sign_ok
         result["val_mae_pp"] = float(np.mean(val_errors)) if val_errors else None
         result["mae_pp"] = result["val_mae_pp"]
@@ -3346,7 +3392,7 @@ def validation_policy_risk(
     val_runs, perturbations, test_delta_acc, cluster_key="vid", draws=10000, seed=42,
     *, test_delta_wf1=None,
 ):
-    """Compare the forecast with direct selection by validation accuracy or W-F1 (Table 11)."""
+    """Compare the forecast with direct selection by validation accuracy or W-F1 (Figure 8)."""
     if len(val_runs) != len(perturbations) or not val_runs or not all(val_runs):
         raise ValueError("validation rows and perturbations must match by seed")
     validate_cluster_ids(val_runs, cluster_key)
@@ -3587,6 +3633,20 @@ def paired_multiseed_cluster_bootstrap_wf1_diff(
         alpha=alpha,
         seed=seed,
         n_permutations=n_permutations,
+    )
+
+
+def paired_skip_agreement_gain(runs, cluster_key="vid", draws=10000, seed=42):
+    """Measure the full-test gain from returning the reference on admitted agreements."""
+    fused = [[row["prediction"] for row in rows] for rows in runs]
+    skipped = [
+        [dict(row, prediction=row["reference_prediction"])
+         if row.get("admitted", False) and row["reference_prediction"] == row["llm_label"] else row
+         for row in rows]
+        for rows in runs
+    ]
+    return paired_multiseed_cluster_bootstrap_wf1_diff(
+        skipped, fused, cluster_key=cluster_key, n_draws=draws, seed=seed,
     )
 
 
