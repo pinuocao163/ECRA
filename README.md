@@ -201,12 +201,13 @@ Threshold selection uses W-F1 on validation predictions saved with the candidate
 
 Add `--skip-agreements` to `evaluate` to run ECRA+Dis. from the same trained checkpoint. Outputs go under the checkpoint's `skip_agreements/` subdirectory by default.
 
-### Reliability-Filter Replay and Coverage Sweep (Tables 1, 6–8, and 10, Appendix B)
+### Reliability-Filter Replay and Coverage Sweep (Tables 1, 4–6, 8, and 24)
 
 Replay ECRA's reliability thresholds, coverage sweep (`100%/80%/60%/ECRA/20%`), repair/net breakdown, and matched-coverage alternative filters on the unfiltered checkpoints (`ablations/all_records_xi`) with 10,000-draw paired multi-seed cluster-bootstrap CIs and the log-odds selection decomposition:
 
 ```bash
 python -m ecra filter-replay --config configs/iemocap.json --work outputs/iemocap --name ablations/all_records_xi --bootstrap-draws 10000
+python -m ecra filter-replay --config configs/meld.json    --work outputs/meld    --name ablations/all_records_xi --bootstrap-draws 10000
 python -m ecra filter-replay --config configs/m3ed.json    --work outputs/m3ed    --name ablations/all_records_xi --bootstrap-draws 10000
 ```
 
@@ -220,6 +221,8 @@ python scripts/filter_intervals.py --run-dir outputs/m3ed/ablations/all_records_
 Figure 7's coverage sweep targets coverage among turns at risk. Table 8 compares single-signal filters at the reliability filter's coverage and includes the mean checkpoint step and preset steps `0.25`, `0.50`, and `0.75`. `ecra_permuted_across` and `ecra_permuted_within` average 100 permutations per checkpoint. Both use quartiles of the reference margins over valid test turns and shuffle within each agreement-by-quartile group. Table 8 reports both `across` and `within` on English (and Table 1 reports `across` on all three corpora). `within` additionally preserves admission status within each group.
 
 `filter_and_skip.policies` gives repairs, harms, and net correct predictions for the four replays in Figure 5, plus full-test coverage and W-F1 for Table 6. `contrasts` and `wf1_contrasts` report the paired effects of adding each safeguard when the other is already in place. Appendix B compares the veto oracle gain with the net gain from skipping agreements. `agreement_gap_bonferroni` gives the three-corpus adjusted interval for the admitted-minus-blocked agreement harm-rate gap. The alternative filter report includes paired changes from learned steps to the mean and permuted steps.
+
+For Table 24, `harm_rate_gap_decomposition` in `filter_replay.json` gives `mix_pp`, `agreement_risk_pp`, `disagreement_risk_pp`, and `overall_gap_pp` from Eq. 13. It pools valid turns with a correct reference across seeds, then takes arithmetic midpoints of the admitted and blocked agreement fractions and group harm rates. The three terms sum to the observed gap before rounding. `agreement_share_of_risk_increase_pct` gives the agreement term's share when both risk contributions are nonnegative and their sum is positive. Undefined terms are `null`. Figure 1(b)'s expected gap is `expected_q_admitted - expected_q_blocked`, which uses group harm rates pooled over all fused turns.
 
 For the Appendix E combined agreement harm-rate gap, point `compare-filter-gaps` to the unfiltered predictions from all three corpora. It replays the same thresholds, pools counts across seeds, and bootstraps dialogues on IEMOCAP and MELD and series on M3ED. `combined_filter_gap.json` reports the combined gap with fixed inverse-bootstrap-variance weights and a percentile interval from independent corpus draws. Draws with an undefined agreement rate are excluded.
 
@@ -411,6 +414,7 @@ DATASET=m3ed    bash scripts/run_replay.sh
 | Table 18 (causal baselines, Holm correction, and Base + ECRA) | `run_ablations.sh` trains the included backbones and `ablations/base_ecra`. Run `compare-baselines` with the exported predictions for the causal baselines. |
 | Tables 19–21 (reliability routes, calibration, and cost) | `replay-reliability-routes`, `replay`, and `benchmark-cost` |
 | Tables 22–23 (proposal sources and stability across annotation sets) | `replay-proposal-sources`, `sample-annotation-sets`, and `replay-annotation-sets` |
+| Table 24 (harm-rate gap decomposition, Eq. 13) | `filter-replay --name ablations/all_records_xi` for each corpus |
 
 The held-out IEMOCAP script creates a separate work directory per session, rebuilds the splits and annotations, and trains ECRA and a standalone SDT for each seed. For Figure 9(a), it replays skipping agreements and skipping the largest reference margins on the same checkpoints at equal coverage for Sessions 1–4. The standalone SDT comparison uses all five sessions. With existing predictions in `<work>/SesXX/{runs,base_runs}/<seed>/test_predictions.jsonl`, run `python -m ecra summarize-heldout --config configs/iemocap.json --work <work>` directly.
 

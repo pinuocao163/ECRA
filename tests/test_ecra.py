@@ -2068,6 +2068,44 @@ class PaperStrictAlignment(unittest.TestCase):
             cli_rep = json.loads(out_file.read_text(encoding="utf-8"))
             self.assertIn("log_odds_decomposition", cli_rep)
             self.assertIn("q, admitted - all", cli_rep["contrasts"])
+            self.assertEqual(cli_rep["harm_rate_gap_decomposition"], rep["harm_rate_gap_decomposition"])
+
+    def test_harm_rate_gap_decomposition_pools_only_valid_turns_at_risk(self):
+        from ecra.consensus import filter_replay_analysis
+
+        def rows_for_seed(counts):
+            groups = [(0.90, 0), (0.90, 1), (0.70, 0), (0.70, 1)]
+            rows = []
+            for (gamma, llm_label), (count, harms) in zip(groups, counts):
+                for i in range(count):
+                    rows.append(dict(vid=f"d{len(rows) // 2}", label=0, reference_prediction=0,
+                                     llm_label=llm_label, prediction=int(i < harms), valid=True, gamma=gamma, rho=0.75))
+            rows.extend([
+                dict(vid="d5", label=0, reference_prediction=0, llm_label=0, prediction=1,
+                     valid=False, gamma=0.90, rho=0.75),
+                dict(vid="d5", label=0, reference_prediction=1, llm_label=0, prediction=0,
+                     valid=True, gamma=0.90, rho=0.75),
+            ])
+            return rows
+
+        runs = [rows_for_seed([(7, 2), (1, 1), (1, 0), (1, 1)]),
+                rows_for_seed([(1, 0), (1, 0), (1, 0), (7, 2)])]
+        report = filter_replay_analysis(runs, draws=30, compute_wf1_contrasts=False)
+        gap = report["harm_rate_gap_decomposition"]
+        expected = dict(mix_pp=-18.75, agreement_risk_pp=12.5, disagreement_risk_pp=6.25,
+                        overall_gap_pp=0.0, agreement_share_of_risk_increase_pct=100 * 2 / 3)
+        for name, value in expected.items():
+            self.assertAlmostEqual(gap[name], value)
+        self.assertAlmostEqual(gap["overall_gap_pp"], report["contrasts"]["q, admitted - blocked"]["estimate"])
+        self.assertAlmostEqual(report["expected_q_admitted"] - report["expected_q_blocked"], -12.0)
+
+        no_admitted_disagreements = [[r for r in rows if r["gamma"] < 0.85 or r["llm_label"] == 0] for rows in runs]
+        sparse_gap = filter_replay_analysis(no_admitted_disagreements, draws=30, compute_wf1_contrasts=False)[
+            "harm_rate_gap_decomposition"
+        ]
+        self.assertIsNone(sparse_gap["mix_pp"])
+        self.assertIsNone(sparse_gap["disagreement_risk_pp"])
+        self.assertIsNotNone(sparse_gap["overall_gap_pp"])
 
     def test_predict_share_from_llm_accuracy_matches_table2(self):
         from ecra.consensus import predict_share_from_llm_accuracy

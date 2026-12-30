@@ -628,8 +628,8 @@ def filter_replay_analysis(
 ):
     """Replay ECRA reliability thresholds and coverage sweeps on unfiltered checkpoints.
 
-    Matches Section 4.2 (Table 1) and Appendix B (Tables 6, 7, and 8, log-odds decomposition,
-    repairs/net counts, and paired multi-seed cluster-bootstrap 95% CIs).
+    Reports the filter replay in Table 1, the Appendix B controls, and the midpoint
+    decomposition of the admitted-minus-blocked harm gap in Table 24.
     """
     validate_cluster_ids(runs, cluster_key)
     nd_col, hd_col, na_col, ha_col = range(4)
@@ -735,6 +735,32 @@ def filter_replay_analysis(
             return (s[..., nd_col] * q_dis + s[..., na_col] * q_agr) / (
                 s[..., nd_col] + s[..., na_col]
             )
+
+    def _harm_rate_gap_decomposition(admitted, blocked, contrasts):
+        # Equation 13 uses the midpoint of the two strata for each group rate and weight.
+        w_admitted = _ratio(admitted[na_col], admitted[na_col] + admitted[nd_col]) / 100
+        w_blocked = _ratio(blocked[na_col], blocked[na_col] + blocked[nd_col]) / 100
+        w_midpoint = (w_admitted + w_blocked) / 2
+        q_agree_midpoint = (
+            _ratio(admitted[ha_col], admitted[na_col]) + _ratio(blocked[ha_col], blocked[na_col])
+        ) / 2
+        q_disagree_midpoint = (
+            _ratio(admitted[hd_col], admitted[nd_col]) + _ratio(blocked[hd_col], blocked[nd_col])
+        ) / 2
+        agreement_risk = w_midpoint * contrasts["q on agreements, admitted - blocked"]
+        disagreement_risk = (1 - w_midpoint) * contrasts["q on disagreements, admitted - blocked"]
+        within_group_risk = agreement_risk + disagreement_risk
+        terms = dict(
+            mix_pp=(w_admitted - w_blocked) * (q_agree_midpoint - q_disagree_midpoint),
+            agreement_risk_pp=agreement_risk,
+            disagreement_risk_pp=disagreement_risk,
+            overall_gap_pp=contrasts["q, admitted - blocked"],
+            agreement_share_of_risk_increase_pct=(
+                100 * agreement_risk / within_group_risk
+                if agreement_risk >= 0 and disagreement_risk >= 0 and within_group_risk > 0 else np.nan
+            ),
+        )
+        return {name: float(value) if np.isfinite(value) else None for name, value in terms.items()}
 
     def _safe_log_ratio(a, b):
         with np.errstate(divide="ignore", invalid="ignore"):
@@ -882,6 +908,7 @@ def filter_replay_analysis(
         admitted_at_risk_disagree_pct=float(100.0 * adm_tot[nd_col] / all_tot[nd_col]) if all_tot[nd_col] > 0 else 0.0,
         expected_q_admitted=float(_expected_rate(adm_tot, all_tot)),
         expected_q_blocked=float(_expected_rate(blk_tot, all_tot)),
+        harm_rate_gap_decomposition=_harm_rate_gap_decomposition(adm_tot, blk_tot, points),
         per_run=dict(
             all=_per_run_entry(all_tot, "all"),
             admitted=_per_run_entry(adm_tot, "admitted"),
@@ -964,7 +991,7 @@ def filter_replay_analysis(
     for coverage in coverages:
         masks = []
         for run in parsed:
-            # Table 6 measures coverage among turns at risk.
+            # Figure 7 measures coverage among turns at risk.
             scores = run["score"]
             keep = np.zeros(len(scores), dtype=bool)
             keep[np.argsort(-scores, kind="stable")[: int(round(coverage * len(keep)))]] = True
@@ -995,7 +1022,7 @@ def alternative_filters_replay(
 ):
     """Compare matched-coverage filters and replay constant and permuted steps.
 
-    Matches Appendix B Table 10 ('Filters at matched coverage').
+    Matches Appendix B Table 8 ('Filters at matched coverage').
     """
     validate_cluster_ids(runs, cluster_key)
     nd_col, hd_col, na_col, ha_col = range(4)
