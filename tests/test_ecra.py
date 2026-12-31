@@ -3334,6 +3334,13 @@ class PaperStrictAlignment(unittest.TestCase):
                 )
             self.assertIn("mean_gamma_agree", agg["conditional_calibration_mean"])
             self.assertIn("mean_gamma_disagree", agg["conditional_calibration_mean"])
+            self.assertIn("weighted_f1_sd", pm["direct_llm"])
+            self.assertIn("weighted_f1_sd", pm["skip_agreements"])
+            self.assertAlmostEqual(
+                agg["conditional_calibration_mean"]["recalibration_5fold"]["raw_gamma"]["brier_disagree_pooled"],
+                agg["calibration_by_group"]["admitted_disagree"]["brier"],
+                places=9,
+            )
 
             custom_ext = work / "custom_ext.json"
             command_eval_external(
@@ -3547,12 +3554,27 @@ class PaperStrictAlignment(unittest.TestCase):
                     )),
                     encoding="utf-8",
                 )
+                (cdir / "asr_replay.json").write_text(
+                    json.dumps(dict(
+                        dataset=corpus,
+                        transcript_quality=dict(wer_pct=12.4),
+                        agreements=dict(ref_acc=94.1, ref_ok=341.2, ref_err=21.4),
+                        forecast_using_asr_val_reference_accuracy=dict(pred_delta_acc=0.23),
+                        forecast_using_asr_reference_accuracy=dict(pred_delta_acc=0.29),
+                        observed_delta_acc=0.31,
+                        skip_minus_ecra_wf1=dict(mean=0.34, ci_low=0.05, ci_high=0.63),
+                    )),
+                    encoding="utf-8",
+                )
             command_summarize_degradation(
                 argparse.Namespace(
                     work=str(deg_work),
                     corpus_run=[f"IEMOCAP={deg_work / 'IEMOCAP' / 'runs'}", f"MELD={deg_work / 'MELD' / 'runs'}"],
                     include_degradation_controls=False,
-                    asr_report=None,
+                    asr_report=[
+                        f"IEMOCAP={deg_work / 'IEMOCAP' / 'runs' / 'asr_replay.json'}",
+                        f"MELD={deg_work / 'MELD' / 'runs' / 'asr_replay.json'}",
+                    ],
                     mkfm_report=[
                         f"IEMOCAP={deg_work / 'IEMOCAP' / 'runs' / 'external_consensus_summary.json'}",
                         f"MELD={deg_work / 'MELD' / 'runs' / 'external_consensus_summary.json'}",
@@ -3562,6 +3584,8 @@ class PaperStrictAlignment(unittest.TestCase):
                 cfg,
             )
             deg_sum = json.loads((deg_work / "degradation_summary.json").read_text(encoding="utf-8"))
+            self.assertAlmostEqual(deg_sum["deployment"]["IEMOCAP"]["ASR"]["val_pred_delta_acc"], 0.23, places=6)
+            self.assertEqual(deg_sum["deployment"]["IEMOCAP"]["ASR"]["forecast_source"], "asr_val")
             self.assertAlmostEqual(deg_sum["deployment"]["IEMOCAP"]["MKFM+ACS"]["p_star_pct"], 72.7, places=6)
             self.assertAlmostEqual(deg_sum["deployment"]["IEMOCAP"]["MKFM+ACS"]["val_p_star_pct"], 72.7, places=6)
             self.assertAlmostEqual(deg_sum["deployment"]["IEMOCAP"]["MKFM+ACS"]["test_p_star_pct"], 80.1, places=6)

@@ -936,6 +936,16 @@ def command_replay(args, config):
         ]
         return float(np.mean(vals)) if vals else None
 
+    def _sd_policy_field(group_key, sub_key, field):
+        vals = [
+            r[group_key][sub_key][field]
+            for r in reports
+            if group_key in r and sub_key in r[group_key] and r[group_key][sub_key].get(field) is not None
+        ]
+        if not vals:
+            return None
+        return float(np.std(vals, ddof=1)) if len(vals) > 1 else 0.0
+
     policy_means = {}
     for pname in (
         "reference_only",
@@ -950,7 +960,9 @@ def command_replay(args, config):
         if wf1_m is not None:
             entry_pm = dict(
                 weighted_f1=wf1_m,
+                weighted_f1_sd=_sd_policy_field("policies", pname, "weighted_f1"),
                 macro_f1=_mean_policy_field("policies", pname, "macro_f1"),
+                macro_f1_sd=_sd_policy_field("policies", pname, "macro_f1"),
             )
             cov_m = _mean_policy_field("policies", pname, "coverage")
             if cov_m is not None:
@@ -1013,22 +1025,36 @@ def command_replay(args, config):
     if cal_valid:
         recal_summary = {}
         for mname in ("raw_gamma", "gamma_only", "gamma_plus_agree", "full"):
-            b_dis = [
-                c["recalibration_5fold"][mname]["brier_disagree"]
+            b_dis_pairs = [
+                (
+                    c["recalibration_5fold"][mname]["brier_disagree"],
+                    int(c["recalibration_5fold"][mname].get("n_disagree", 1)),
+                )
                 for c in cal_valid
                 if mname in c.get("recalibration_5fold", {})
                 and c["recalibration_5fold"][mname].get("brier_disagree") is not None
             ]
-            b_agr = [
-                c["recalibration_5fold"][mname]["brier_agree"]
+            b_agr_pairs = [
+                (
+                    c["recalibration_5fold"][mname]["brier_agree"],
+                    int(c["recalibration_5fold"][mname].get("n_agree", 1)),
+                )
                 for c in cal_valid
                 if mname in c.get("recalibration_5fold", {})
                 and c["recalibration_5fold"][mname].get("brier_agree") is not None
             ]
-            if b_dis or b_agr:
+            if b_dis_pairs or b_agr_pairs:
+                agr_w = sum(n for _, n in b_agr_pairs)
+                dis_w = sum(n for _, n in b_dis_pairs)
                 recal_summary[mname] = dict(
-                    brier_agree=float(np.mean(b_agr)) if b_agr else None,
-                    brier_disagree=float(np.mean(b_dis)) if b_dis else None,
+                    brier_agree=float(np.mean([v for v, _ in b_agr_pairs])) if b_agr_pairs else None,
+                    brier_disagree=float(np.mean([v for v, _ in b_dis_pairs])) if b_dis_pairs else None,
+                    brier_agree_pooled=(
+                        float(sum(v * n for v, n in b_agr_pairs) / agr_w) if agr_w > 0 else None
+                    ),
+                    brier_disagree_pooled=(
+                        float(sum(v * n for v, n in b_dis_pairs) / dis_w) if dis_w > 0 else None
+                    ),
                 )
         ag_llm_ok, ag_tot, ag_gamma_sum = 0, 0, 0.0
         dis_llm_ok, dis_tot, dis_gamma_sum = 0, 0, 0.0
@@ -1974,9 +2000,13 @@ def command_summarize_degradation(args, config):
         for corpus, report in asr.items():
             gain = report["skip_minus_ecra_wf1"]
             agreement = report["agreements"]
+            val_asr_fc = report.get("forecast_using_asr_val_reference_accuracy")
+            test_asr_fc = report["forecast_using_asr_reference_accuracy"]
+            chosen_fc = val_asr_fc if val_asr_fc is not None else test_asr_fc
             deployment.setdefault(corpus, {})["ASR"] = dict(
                 p=agreement["ref_acc"], correct_agreements=agreement["ref_ok"], wrong_agreements=agreement["ref_err"],
-                val_pred_delta_acc=report["forecast_using_asr_reference_accuracy"]["pred_delta_acc"],
+                val_pred_delta_acc=chosen_fc["pred_delta_acc"],
+                forecast_source="asr_val" if val_asr_fc is not None else "asr_test",
                 obs_delta_acc=report["observed_delta_acc"], obs_delta_wf1=gain["mean"],
                 obs_delta_wf1_ci95=[gain["ci_low"], gain["ci_high"]], wer_pct=report["transcript_quality"]["wer_pct"],
             )

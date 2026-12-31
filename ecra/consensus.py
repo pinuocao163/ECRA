@@ -3294,7 +3294,10 @@ def conditional_calibration_audit(train_rows, test_rows, n_splits=5, seed=42, de
             di_m = ag == 0.0
 
             acc_di = float(yk[di_m].mean()) if di_m.any() else None
+            n_ag_ev, n_di_ev = int(ag_m.sum()), int(di_m.sum())
             recal["raw_gamma"] = dict(
+                n_agree=n_ag_ev,
+                n_disagree=n_di_ev,
                 brier_agree=float(np.mean((g_ev[ag_m] - yk[ag_m]) ** 2)) if ag_m.any() else None,
                 brier_disagree=float(np.mean((g_ev[di_m] - yk[di_m]) ** 2)) if di_m.any() else None,
                 brier_disagree_lower_bound=(
@@ -3325,6 +3328,8 @@ def conditional_calibration_audit(train_rows, test_rows, n_splits=5, seed=42, de
                         lr.fit(X[fm], yk[fm])
                         oof_p[hm] = lr.predict_proba(X[hm])[:, 1]
                 recal[fname] = dict(
+                    n_agree=n_ag_ev,
+                    n_disagree=n_di_ev,
                     brier_agree=float(np.mean((oof_p[ag_m] - yk[ag_m]) ** 2)) if ag_m.any() else None,
                     brier_disagree=float(np.mean((oof_p[di_m] - yk[di_m]) ** 2)) if di_m.any() else None,
                     nll_agree=float(log_loss(yk[ag_m], np.clip(oof_p[ag_m], 1e-6, 1 - 1e-6), labels=[0, 1])) if ag_m.any() else None,
