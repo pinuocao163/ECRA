@@ -138,7 +138,7 @@ def break_even_stats(labels, base_preds, final_preds, mask=None):
 def pooled_break_even_stats(runs, group="agree", admitted_only=True):
     """Pool counts across matched seeds before computing p, r, q, and break-even p*.
 
-    Canonical multi-seed definition used across Tables 3, 4, and 11 and validation_breakeven_ci:
+    Canonical multi-seed definition used across Tables 2, 4, and 9 and validation_breakeven_ci:
     r = sum(B_s) / sum(N_err_s), q = sum(H_s) / sum(N_ok_s), p* = r / (r + q).
     """
     n_seeds = 0
@@ -210,7 +210,7 @@ def pooled_break_even_stats(runs, group="agree", admitted_only=True):
 
 
 def pooled_odds_and_lambda(runs, admitted_only=True):
-    """Pooled multi-seed Table 3 and Table 11 counts, odds, Lambda, and break-even ratios."""
+    """Pooled multi-seed Table 2 and Table 9 counts, odds, Lambda, and break-even ratios."""
     st_all = pooled_break_even_stats(runs, group="all", admitted_only=admitted_only)
     st_ag = pooled_break_even_stats(runs, group="agree", admitted_only=admitted_only)
     st_dis = pooled_break_even_stats(runs, group="disagree", admitted_only=admitted_only)
@@ -375,7 +375,7 @@ def fusion_output_outcomes(runs):
 def agreement_skipping_by_emotion(
     runs, labels, confusable_pairs, cluster_key=None, draws=10000, alpha=0.05, seed=42
 ):
-    """Table 16 attributes reverted repairs, harms, and paired class F1 CIs to gold emotion."""
+    """Table 17 attributes reverted repairs, harms, and paired class F1 CIs to gold emotion."""
     if not runs or not any(runs):
         raise ValueError("runs must be non-empty")
     indices = np.arange(len(labels))
@@ -892,6 +892,36 @@ def filter_replay_analysis(
         else None
     )
 
+    expected_q_adm = float(_expected_rate(adm_tot, all_tot))
+    expected_q_blk = float(_expected_rate(blk_tot, all_tot))
+    all_cov_pct = policies["all_fuse"]["coverage_pct"]
+    adm_cov_pct = policies["admitted_fuse"]["coverage_pct"]
+    random_keep_frac = float(adm_cov_pct / all_cov_pct) if all_cov_pct > 0 else 0.0
+    rand_b_ag = random_keep_frac * b_all_ag / n_seeds
+    rand_b_dis = random_keep_frac * b_all_dis / n_seeds
+    rand_b_tot = random_keep_frac * b_all_tot / n_seeds
+    rand_h_ag = random_keep_frac * float(all_tot[ha_col]) / n_seeds
+    rand_h_dis = random_keep_frac * float(all_tot[hd_col]) / n_seeds
+    rand_h_tot = random_keep_frac * harms_all / n_seeds
+    harms_adm_per_run = float(adm_tot[hd_col] + adm_tot[ha_col]) / n_seeds
+    random_expected = dict(
+        coverage_pct=float(adm_cov_pct),
+        keep_fraction_of_valid=random_keep_frac,
+        B_agree=float(round(rand_b_ag, 4)),
+        B_disagree=float(round(rand_b_dis, 4)),
+        B_total=float(round(rand_b_tot, 4)),
+        H_agree=float(round(rand_h_ag, 4)),
+        H_disagree=float(round(rand_h_dis, 4)),
+        H_total=float(round(rand_h_tot, 4)),
+        net=float(round(rand_b_tot - rand_h_tot, 4)),
+        repair_enrichment_vs_random=(
+            float((b_adm_tot / n_seeds) / rand_b_tot) if rand_b_tot > 0 else None
+        ),
+        harm_enrichment_vs_random=(
+            float(harms_adm_per_run / rand_h_tot) if rand_h_tot > 0 else None
+        ),
+    )
+
     report = dict(
         seeds=n_seeds,
         clusters=int(len(clusters)),
@@ -906,16 +936,19 @@ def filter_replay_analysis(
         admitted_coverage_pct=float(100.0 * risk_adm / risk_all) if risk_all > 0 else 0.0,
         admitted_at_risk_agree_pct=float(100.0 * adm_tot[na_col] / all_tot[na_col]) if all_tot[na_col] > 0 else 0.0,
         admitted_at_risk_disagree_pct=float(100.0 * adm_tot[nd_col] / all_tot[nd_col]) if all_tot[nd_col] > 0 else 0.0,
-        expected_q_admitted=float(_expected_rate(adm_tot, all_tot)),
-        expected_q_blocked=float(_expected_rate(blk_tot, all_tot)),
+        expected_q_admitted=expected_q_adm,
+        expected_q_blocked=expected_q_blk,
+        expected_q_diff=float(expected_q_adm - expected_q_blk),
         harm_rate_gap_decomposition=_harm_rate_gap_decomposition(adm_tot, blk_tot, points),
         per_run=dict(
             all=_per_run_entry(all_tot, "all"),
             admitted=_per_run_entry(adm_tot, "admitted"),
             blocked=_per_run_entry(blk_tot, "blocked"),
+            random_expected=random_expected,
         ),
         filter_and_skip=dict(
             policies=policies,
+            random_filter_expected=random_expected,
             net_correct_per_run=dict(zip(names, net_points.tolist())),
             net_correct_by_policy_per_run=dict(
                 all=dict(fuse=float(net_points[0]), veto=float(net_points[0] + all_tot[hd_col] / n_seeds),
@@ -1165,13 +1198,23 @@ def alternative_filters_replay(
         a_pct = float(_ratio(a_tot[na_col], a_tot[nd_col] + a_tot[na_col]))
         share_pct = float(_ratio(a_tot[ha_col], a_tot[hd_col] + a_tot[ha_col]))
         if mask_key == "none":
-            return dict(a_pct=a_pct, share_pct=share_pct, delta_q_agree=None, delta_q_agree_ci95=None), None
-        dq = float(_ratio(a_tot[ha_col], a_tot[na_col]) - _ratio(b_tot[ha_col], b_tot[na_col]))
+            return dict(
+                a_pct=a_pct, share_pct=share_pct,
+                q_agree_admitted=None, q_agree_blocked=None,
+                delta_q_agree=None, delta_q_agree_ci95=None,
+            ), None
+        q_adm = float(_ratio(a_tot[ha_col], a_tot[na_col]))
+        q_blk = float(_ratio(b_tot[ha_col], b_tot[na_col]))
+        dq = float(q_adm - q_blk)
         wa = weights @ adm
         wb = weights @ blk
         dq_s = _ratio(wa[:, ha_col], wa[:, na_col]) - _ratio(wb[:, ha_col], wb[:, na_col])
         ci = _interval(dq_s)
-        return dict(a_pct=a_pct, share_pct=share_pct, delta_q_agree=dq, delta_q_agree_ci95=ci), dq_s
+        return dict(
+            a_pct=a_pct, share_pct=share_pct,
+            q_agree_admitted=q_adm, q_agree_blocked=q_blk,
+            delta_q_agree=dq, delta_q_agree_ci95=ci,
+        ), dq_s
 
     def _interval(values):
         finite = values[np.isfinite(values)]
@@ -1219,10 +1262,178 @@ def alternative_filters_replay(
     return out
 
 
+def step_replay_summary(
+    runs,
+    delta_gamma=0.85,
+    delta_rho=0.60,
+    cluster_key="vid",
+    draws=10000,
+    seed=42,
+    step_permutations=100,
+):
+    """Table 25 step replays: separate admitted/blocked q_= plus admitted B, H, and W-F1.
+
+    Evaluates Learned, Constant (mean), and Permuted across steps with turns and proposals
+    fixed. For SDT + ECRA, pass predictions collected with admission lifted at inference
+    so blocked valid turns take step tau_i * xi_i (collect_lifted_filter_predictions).
+    """
+    validate_cluster_ids(runs, cluster_key)
+    if step_permutations < 0:
+        raise ValueError("step_permutations must be nonnegative")
+    if not runs or not any(runs):
+        raise ValueError("step_replay_summary requires non-empty prediction runs")
+
+    clusters = sorted({str(row[cluster_key]) for rows in runs for row in rows})
+    position = {c: i for i, c in enumerate(clusters)}
+    rng = np.random.default_rng(seed)
+    weights = np.random.default_rng(seed).multinomial(
+        len(clusters), np.full(len(clusters), 1.0 / len(clusters)), size=draws
+    ).astype(float)
+
+    modes = ("learned", "constant_mean", "permuted_across") if step_permutations else ("learned", "constant_mean")
+    # Per-mode cluster stats: (n_agree_adm, h_agree_adm, n_agree_blk, h_agree_blk)
+    cluster_counts = {m: np.zeros((len(clusters), 4), dtype=np.float64) for m in modes}
+    b_runs = {m: [] for m in modes}
+    h_runs = {m: [] for m in modes}
+    wf1_runs = {m: [] for m in modes}
+    mean_steps = []
+    n_seeds = 0
+
+    for rows in runs:
+        if not rows:
+            continue
+        valid_idx = np.flatnonzero([bool(r.get("valid", True)) for r in rows])
+        if not valid_idx.size:
+            continue
+        valid_rows = [rows[int(i)] for i in valid_idx]
+        if not all(
+            r.get("base_logits") is not None and r.get("rel_logits") is not None and r.get("eta") is not None
+            for r in valid_rows
+        ):
+            raise ValueError("step_replay_summary requires base_logits, rel_logits, and eta on all valid turns")
+        n_seeds += 1
+        labels_full = np.asarray([int(r["label"]) for r in rows], dtype=np.int64)
+        ref_full = np.asarray([int(r["reference_prediction"]) for r in rows], dtype=np.int64)
+        labels_v = labels_full[valid_idx]
+        ref_v = ref_full[valid_idx]
+        at_risk_v = ref_v == labels_v
+        agree_v = np.asarray(
+            [int(r["reference_prediction"]) == int(r.get("llm_label", -1)) for r in valid_rows],
+            dtype=bool,
+        )
+        admitted_v = reliability_filter_mask(valid_rows, delta_gamma, delta_rho)
+        adm_full_idx = valid_idx[admitted_v]
+        base_z = np.asarray([r["base_logits"] for r in valid_rows], dtype=np.float64)
+        rel_z = np.asarray([r["rel_logits"] for r in valid_rows], dtype=np.float64)
+        eta_all = np.asarray([float(r["eta"]) for r in valid_rows], dtype=np.float64)
+        mean_eta = float(eta_all.mean())
+        mean_steps.append(mean_eta)
+        cl_idx_v = np.asarray([position[str(r[cluster_key])] for r in valid_rows], dtype=int)
+
+        agree_adm = at_risk_v & agree_v & admitted_v
+        agree_blk = at_risk_v & agree_v & (~admitted_v)
+
+        def _eval_step_vec(eta_vec):
+            pred_v = ((1.0 - eta_vec[:, None]) * base_z + eta_vec[:, None] * rel_z).argmax(axis=-1)
+            harm_v = (at_risk_v & (pred_v != labels_v)).astype(np.float64)
+            b_adm = float(((~at_risk_v) & (pred_v == labels_v) & admitted_v).sum())
+            h_adm = float((at_risk_v & (pred_v != labels_v) & admitted_v).sum())
+            full_pred = ref_full.copy()
+            full_pred[adm_full_idx] = pred_v[admitted_v]
+            return harm_v, b_adm, h_adm, _wf1(labels_full, full_pred)
+
+        for mode, eta_vec in (("learned", eta_all), ("constant_mean", np.full_like(eta_all, mean_eta))):
+            harm_v, b_adm, h_adm, wf1 = _eval_step_vec(eta_vec)
+            np.add.at(cluster_counts[mode][:, 0], cl_idx_v, agree_adm.astype(float))
+            np.add.at(cluster_counts[mode][:, 1], cl_idx_v, agree_adm * harm_v)
+            np.add.at(cluster_counts[mode][:, 2], cl_idx_v, agree_blk.astype(float))
+            np.add.at(cluster_counts[mode][:, 3], cl_idx_v, agree_blk * harm_v)
+            b_runs[mode].append(b_adm)
+            h_runs[mode].append(h_adm)
+            wf1_runs[mode].append(wf1)
+
+        if step_permutations:
+            margins = np.asarray([
+                r["reference_margin"] if r.get("reference_margin") is not None
+                else np.diff(np.sort(r["base_logits"])[-2:])[0]
+                for r in valid_rows
+            ], dtype=np.float64)
+            cuts = np.quantile(margins, [0.25, 0.50, 0.75])
+            quartiles = np.searchsorted(cuts, margins, side="right")
+            cells = quartiles + 4 * agree_v
+            groups = [np.flatnonzero(cells == cell) for cell in np.unique(cells)]
+            shuffled = eta_all.copy()
+            harm_acc = np.zeros(len(valid_rows), dtype=np.float64)
+            b_acc, h_acc, wf1_acc = 0.0, 0.0, 0.0
+            for _ in range(step_permutations):
+                for group in groups:
+                    shuffled[group] = rng.permutation(eta_all[group])
+                hv, ba, ha, wf = _eval_step_vec(shuffled)
+                harm_acc += hv
+                b_acc += ba
+                h_acc += ha
+                wf1_acc += wf
+            harm_avg = harm_acc / step_permutations
+            np.add.at(cluster_counts["permuted_across"][:, 0], cl_idx_v, agree_adm.astype(float))
+            np.add.at(cluster_counts["permuted_across"][:, 1], cl_idx_v, agree_adm * harm_avg)
+            np.add.at(cluster_counts["permuted_across"][:, 2], cl_idx_v, agree_blk.astype(float))
+            np.add.at(cluster_counts["permuted_across"][:, 3], cl_idx_v, agree_blk * harm_avg)
+            b_runs["permuted_across"].append(b_acc / step_permutations)
+            h_runs["permuted_across"].append(h_acc / step_permutations)
+            wf1_runs["permuted_across"].append(wf1_acc / step_permutations)
+
+    if n_seeds == 0:
+        raise ValueError("no valid test turns found for step replay")
+
+    def _ratio(a, b):
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return 100.0 * a / b
+
+    def _interval(values):
+        finite = values[np.isfinite(values)]
+        return np.percentile(finite, [2.5, 97.5]).tolist() if finite.size else [math.nan, math.nan]
+
+    result = dict(
+        n_seeds=n_seeds,
+        clusters=len(clusters),
+        draws=int(draws),
+        step_per_checkpoint=mean_steps,
+        mean_step=float(np.mean(mean_steps)),
+    )
+    gap_draws = {}
+    for mode in modes:
+        tot = cluster_counts[mode].sum(0)
+        q_adm = float(_ratio(tot[1], tot[0]))
+        q_blk = float(_ratio(tot[3], tot[2]))
+        dq = float(q_adm - q_blk)
+        boot = weights @ cluster_counts[mode]
+        dq_s = _ratio(boot[:, 1], boot[:, 0]) - _ratio(boot[:, 3], boot[:, 2])
+        gap_draws[mode] = dq_s
+        entry = dict(
+            q_agree_admitted=q_adm,
+            q_agree_blocked=q_blk,
+            delta_q_agree=dq,
+            delta_q_agree_ci95=_interval(dq_s),
+            B_admitted=float(np.mean(b_runs[mode])),
+            H_admitted=float(np.mean(h_runs[mode])),
+            weighted_f1=float(np.mean(wf1_runs[mode])),
+        )
+        if mode == "permuted_across":
+            entry["permutations_per_checkpoint"] = int(step_permutations)
+        result[mode] = entry
+    for mode in ("constant_mean", "permuted_across"):
+        if mode in gap_draws:
+            result[f"learned_minus_{mode}_delta_q_agree"] = dict(
+                estimate=float(result["learned"]["delta_q_agree"] - result[mode]["delta_q_agree"]),
+                ci95=_interval(gap_draws["learned"] - gap_draws[mode]),
+            )
+    return result
+
+
 def validation_breakeven_ci(val_runs, cluster_key="vid", draws=10000, seed=42, admitted_only=True):
     """Paired cluster-bootstrap 95% CI for validation break-even p* = r/(r+q) on agreements.
 
-    Matches Appendix C Table 11 ('95% CI of p*'). Pools counts across matched seeds within
+    Matches Appendix C Table 9 ('95% CI of p*'). Pools counts across matched seeds within
     each cluster-bootstrap draw so point estimate matches pooled_break_even_stats exactly.
     """
     validate_cluster_ids(val_runs, cluster_key)
@@ -1425,7 +1636,7 @@ def matched_retraining_harm_rates(
 
 
 def compare_llm_variants(variants, baseline, cluster_key="vid", draws=10000, seed=42):
-    """Pool turns across seeds for the rates in Tables 2 and 9."""
+    """Pool turns across seeds for the rates in Figure 3, Table 7, and Table 16."""
     if baseline not in variants or len(variants) < 2:
         raise ValueError("provide the baseline LLM and at least one comparison")
     seeds = sorted(variants[baseline])
@@ -1879,6 +2090,49 @@ def validation_check_error_bound(n, theta):
     )
 
 
+def validation_required_agreements(change_rate, theta, max_error=0.05, max_n=10000):
+    """Minimum admitted validation agreements for <= max_error under independent flips (Appendix C).
+
+    Models the number of changed agreements as K ~ Bin(M, change_rate) and, given K = k,
+    the wrong-choice probability (counting ties and k = 0 as errors) as Pr[Bin(k, theta) <= floor(k/2)].
+    """
+    from scipy.stats import binom
+
+    p_chg = float(change_rate)
+    theta = float(theta)
+    if p_chg <= 0.0 or theta <= 0.5 or max_error <= 0.0:
+        return dict(required_agreements=None, error_prob=None, max_error=float(max_error))
+    p_chg = min(p_chg, 1.0)
+    theta = min(theta, 1.0)
+    max_k = min(max_n, int(max_n * p_chg + 8.0 * math.sqrt(max_n * p_chg + 1.0)) + 20)
+    ks = np.arange(max_k + 1)
+    cond_err = np.empty(max_k + 1, dtype=np.float64)
+    cond_err[0] = 1.0
+    if max_k > 0:
+        cond_err[1:] = binom.cdf(ks[1:] // 2, ks[1:], theta)
+
+    def _mixture_err(m):
+        hi = min(m, max_k)
+        return float(np.dot(binom.pmf(ks[: hi + 1], m, p_chg), cond_err[: hi + 1]))
+
+    if _mixture_err(max_n) > max_error:
+        return dict(required_agreements=None, error_prob=float(_mixture_err(max_n)), max_error=float(max_error))
+    lo, hi = 1, max_n
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if _mixture_err(mid) <= max_error:
+            hi = mid
+        else:
+            lo = mid + 1
+    while lo > 1 and _mixture_err(lo - 1) <= max_error:
+        lo -= 1
+    return dict(
+        required_agreements=int(lo),
+        error_prob=float(_mixture_err(lo)),
+        max_error=float(max_error),
+    )
+
+
 def midpoint_decomposition(agree_stats, disagree_stats):
     p_a = agree_stats["ref_acc"] / 100.0
     r_a = agree_stats["repair_rate"] / 100.0
@@ -2090,7 +2344,7 @@ def margin_quartile_analysis(rows, cutpoints=None, min_cell=5):
 
 
 def pooled_margin_quartile_analysis(runs, cutpoints, cluster_key="vid", draws=10000, seed=42, min_cell=5):
-    """Compute Figure 3 and Table 13 quartile counts and contrasts with validation cuts and cluster resampling."""
+    """Compute Figure 6 and Table 12 quartile counts and contrasts with validation cuts and cluster resampling."""
     if not runs or len(runs) != len(cutpoints):
         raise ValueError("runs and cutpoints must be non-empty and match in length")
     validate_cluster_ids(runs, cluster_key)
@@ -3157,7 +3411,7 @@ def recognizer_degradation_sweep(
 ):
     """Degrade reference logits and choose cache corruptions from clean admitted turns.
 
-    Implements Table 4 and the fixed-layer controls of Table 12:
+    Implements Figure 4, Table 10, and the fixed-layer controls of Table 11:
     levels L1-L5 pair isotropic Gaussian logit noise sigma_l in {0, 0.5, 1.0, 1.5, 2.0}
     with evidence-aligned cache-label corruption on {0, 10, 20, 35, 50}% of admitted turns,
     averaged over 10 independent perturbation draws (RNG seeds 2026-2035).
@@ -3755,7 +4009,7 @@ def pooled_session_bootstrap_wf1_diff(
 
 
 def holm_bonferroni_correction(pvalues, alpha=0.05):
-    """Holm step-down multiplicity correction (Appendix F Table 17 over nine baselines)."""
+    """Holm step-down multiplicity correction (Appendix F Table 18 over nine baselines)."""
     p = np.asarray(pvalues, dtype=np.float64)
     m = len(p)
     order = np.argsort(p)
@@ -3778,7 +4032,7 @@ def holm_bonferroni_correction(pvalues, alpha=0.05):
 def cremad_unimodal_consensus_break_rate(both_right_fused_right, both_right_fused_wrong):
     """Conditional consensus-breaking rate (%) from unimodal/multimodal outcome percentages.
 
-    Matches Section 2 and Appendix E ('Audio-video fusion on CREMA-D', Kontras et al. 2026 Fig. 4).
+    Matches Section 4.6 and Appendix E ('Audio-video fusion on CREMA-D', Kontras et al. 2025 Fig. 4).
     """
     denom = float(both_right_fused_right) + float(both_right_fused_wrong)
     if denom <= 0.0:

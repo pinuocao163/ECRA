@@ -22,7 +22,7 @@ The codebase implements the accounting, formal diagnostics, and fusion testbed p
   - Offline LLM structured annotation generation, stochastic self-consistency sampling (`self-consistency`), and 5-fold dialogue-level temperature scaling for calibrated confidence $\gamma_i$.
   - Learned evidence support $\rho_i$, hard admission $A_i = M_i^{\mathrm{cache}} \mathbb{I}(\rho_i \ge \delta_\rho) \mathbb{I}(\gamma_i \ge \delta_\gamma)$ (Eq. 4), trust $\tau_i = \gamma_i (1 - \alpha + \alpha \rho_i)$ (Eq. 5), and trust-bounded residual update $h_i^{\mathrm{final}} = h_i^{\mathrm{base}} + A_i \tau_i \xi_i (h_i^{\mathrm{rel}} - h_i^{\mathrm{base}})$ (Eq. 6) with the step modulator in Eq. 11.
   - Inference-time disagreement-only skipping (`ECRA+Dis.`, Section 3.5) and agreement-aware training controls (`skip_agreements=true`, `consensus_preserving=true`, consistency loss `lambda_con`, Appendix E).
-- **Matched Replays, Controls, and Audits (Section 4, Appendices B–F):** Reliability-filter replay across coverage levels (`100%/80%/60%/ECRA/20%`), alternative filters, fixed-checkpoint policy replays, OOF utility gates and two-label routers, disagreement and calibration diagnostics, fixed-layer degradation and a layer-rerun control, field permutations, disjoint-bank verification, causal audits, external prediction analysis, and paired dialogue- or series-level inference.
+- **Matched Replays, Controls, and Audits (Section 4, Appendices B–G):** Reliability-filter replay across coverage levels (`100%/80%/60%/ECRA/20%`), alternative filters, fixed-checkpoint policy replays, OOF utility gates and two-label routers, disagreement and calibration diagnostics, fixed-layer degradation and a layer-rerun control, field permutations, disjoint-bank verification, causal audits, external prediction analysis, paired dialogue- or series-level inference, reliability-route / proposal-source / annotation-set controls, and lifted-filter step replays.
 
 ## 3. Requirements
 
@@ -35,7 +35,7 @@ Install Python dependencies with:
 pip install -r requirements.txt
 ```
 
-Core dependencies listed in [requirements.txt](requirements.txt): `numpy`, `scipy`, `scikit-learn`, `torch`, `transformers`, and `jieba`.
+Core dependencies listed in [requirements.txt](requirements.txt): `numpy`, `scipy`, `scikit-learn`, `torch`, `transformers`, `jieba`, and `psutil`.
 
 ## 4. Project Structure
 
@@ -50,6 +50,7 @@ Core dependencies listed in [requirements.txt](requirements.txt): `numpy`, `scip
 ├── ecra/
 │   ├── __init__.py
 │   ├── __main__.py
+│   ├── benchmark.py
 │   ├── cache.py
 │   ├── cli.py
 │   ├── consensus.py
@@ -85,6 +86,7 @@ Core dependencies listed in [requirements.txt](requirements.txt): `numpy`, `scip
 
 - `configs/`: Unified per-corpus hyperparameter configurations matching Appendix F.
 - `docs/ANNOTATION.md`: Complete specification of retrieval, prompt templates, JSON parsing, defaults, and 5-fold temperature scaling.
+- `ecra/benchmark.py`: Wall-clock timing and peak memory benchmarking per pipeline stage (`benchmark-cost`, Table 21).
 - `ecra/data.py`: Dataset loading, dialogue-level split construction (including MELD partitions, M3ED JSON splits, and IEMOCAP leave-one-session-out), confusable pair ranking, and training-only visual PCA helper.
 - `ecra/retrieval.py`: Causal dual-cue retrieval (English word n-gram TF–IDF and M3ED Jieba + character n-gram TF–IDF) and prompt rendering (`original`, `no_av`, `reordered`).
 - `ecra/generation.py`: Greedy BF16 offline annotation generation and stochastic self-consistency sampling (`sample_self_consistency`) via Hugging Face `transformers`.
@@ -171,7 +173,7 @@ Any configuration parameter can be overridden via `--set key=json_value`:
   - Skip in training: `--set skip_agreements=true`
   - Consensus-preserving step in training: `--set consensus_preserving=true`
   - Consistency loss: `--set lambda_con=1.0` (sweep `0.1, 0.3, 1.0, 3.0` on validation W-F1)
-- **Fusion and Safeguard Controls (Tables 1, 6, 15):**
+- **Fusion and Safeguard Controls (Tables 1, 4, 6, 15):**
   - Unfiltered variant (`All turns` / `No safeguard`): `--set use_admission=false --set 'fusion_mode="no_trust_scaling"'`
   - Smaller steps only (`Smaller steps`): `--set use_admission=false`
   - Filter only (`Filter`): `--set 'fusion_mode="no_trust_scaling"'`
@@ -179,7 +181,7 @@ Any configuration parameter can be overridden via `--set key=json_value`:
   - Feature / loss ablations: `use_support=false`, `use_confidence=false`, `use_vad_hints=false`, `use_residual=false`, `shuffle_cache=true`, `lambda_rel=0`, `lambda_llm=0`, `lambda_aff=0`
 - **IEMOCAP Leave-One-Session-Out (Figure 9a, Appendix E):** Pass `--set 'test_session="Ses01"'` (through `"Ses04"`) to `splits` in a dedicated `--work` directory.
 - **Prompt Sensitivity (Table 15):** Pass `--prompt-variant no_av` or `--prompt-variant reordered` to `prompts`.
-- **Disjoint Retrieval Bank Verification (Appendix E `Shared retrieval`):** Generate prompts using `--bank-half first` on `Base`, calibrate, then run `python -m ecra recompute-support --config configs/iemocap.json --work outputs/iemocap_half --bank-half second` to verify support against the disjoint half.
+- **Disjoint Retrieval Bank Verification (Appendix E `Shared retrieval`):** Generate prompts using `--bank-half first` on `Base`, calibrate, run `python -m ecra recompute-support --config configs/iemocap.json --work outputs/iemocap_half --bank-half second` to verify support against the disjoint half, and train `Base` with `--set 'backbone="base"' --cache-file cache_support_second.jsonl`.
 
 The Appendix F prompt uses four JSON fields, including plural `modality_hints`, and places certainty in [0, 1]. Regenerate the prompts, annotations, and calibrated cache in a fresh work directory before retraining with this prompt. See [the prompt specification](docs/ANNOTATION.md).
 
@@ -222,7 +224,7 @@ Figure 7's coverage sweep targets coverage among turns at risk. Table 8 compares
 
 `filter_and_skip.policies` gives repairs, harms, and net correct predictions for the four replays in Figure 5, plus full-test coverage and W-F1 for Table 6. `contrasts` and `wf1_contrasts` report the paired effects of adding each safeguard when the other is already in place. Appendix B compares the veto oracle gain with the net gain from skipping agreements. `agreement_gap_bonferroni` gives the three-corpus adjusted interval for the admitted-minus-blocked agreement harm-rate gap. The alternative filter report includes paired changes from learned steps to the mean and permuted steps.
 
-For Table 24, `harm_rate_gap_decomposition` in `filter_replay.json` gives `mix_pp`, `agreement_risk_pp`, `disagreement_risk_pp`, and `overall_gap_pp` from Eq. 13. It pools valid turns with a correct reference across seeds, then takes arithmetic midpoints of the admitted and blocked agreement fractions and group harm rates. The three terms sum to the observed gap before rounding. `agreement_share_of_risk_increase_pct` gives the agreement term's share when both risk contributions are nonnegative and their sum is positive. Undefined terms are `null`. Figure 1(b)'s expected gap is `expected_q_admitted - expected_q_blocked`, which uses group harm rates pooled over all fused turns.
+For Table 24, `harm_rate_gap_decomposition` in `filter_replay.json` gives `mix_pp`, `agreement_risk_pp`, `disagreement_risk_pp`, and `overall_gap_pp` from Eq. 13. It pools valid turns with a correct reference across seeds, then takes arithmetic midpoints of the admitted and blocked agreement fractions and group harm rates. The three terms sum to the observed gap before rounding. `agreement_share_of_risk_increase_pct` gives the agreement term's share when both risk contributions are nonnegative and their sum is positive. Undefined terms are `null`. Figure 1(b)'s expected gap is exposed directly as `expected_q_diff` (`expected_q_admitted - expected_q_blocked`), which uses group harm rates pooled over all fused turns. Table 5 and Figure 5's equal-coverage random-filter baseline and repair/harm enrichment ratios appear under `per_run.random_expected` (and `filter_and_skip.random_filter_expected`).
 
 For the Appendix E combined agreement harm-rate gap, point `compare-filter-gaps` to the unfiltered predictions from all three corpora. It replays the same thresholds, pools counts across seeds, and bootstraps dialogues on IEMOCAP and MELD and series on M3ED. `combined_filter_gap.json` reports the combined gap with fixed inverse-bootstrap-variance weights and a percentile interval from independent corpus draws. Draws with an undefined agreement rate are excluded.
 
@@ -248,7 +250,7 @@ python -m ecra oof    --config configs/iemocap.json --work outputs/iemocap --dev
 python -m ecra replay --config configs/iemocap.json --work outputs/iemocap --bootstrap-draws 10000
 ```
 
-`replay_summary.json` stores per-seed breakdowns (consensus breaking, Propositions 1–4 diagnostics, margin quartiles and $\mathrm{VoA}$, validation forecasts, matched policy replays, learned gates, two-label routers at the fixed `0.50` threshold plus optional validation-tuned diagnostics, disagreement selection & oracle diagnostics, matched-rate adoption, and conditional calibration / Brier audits on admitted turns). `replay_aggregate.json` stores unified pooled multi-seed break-even stats (`pooled_test_odds_and_lambda`, `pooled_val_agreements`, `validation_breakeven_ci`, `validation_check_error` using the pooled validation harm-to-repair ratio), pooled midpoint, Proposition 3, disagreement-selection, and calibration summaries (`midpoint_decomposition`, `breaking_condition_pooled`, `disagreement_selection_pooled`, `conditional_calibration_mean`, `policy_means` including unrounded five-seed mean learned-gate gain capture shares and two-label router retention ratios, `skip_high_margins_undone`), paired cluster-bootstrap 95% CIs for the policy and Appendix D contrasts (`skip_minus_ecra`, `skip_minus_full_gate`, `skip_minus_gamma_threshold`, W-F1, Macro-F1, and Bonferroni-adjusted intervals), and (on M3ED) exact two-sided sign-flip and sign tests across the 11 series.
+`replay_summary.json` stores per-seed breakdowns (consensus breaking, Propositions 1–4 diagnostics, margin quartiles and $\mathrm{VoA}$, validation forecasts, matched policy replays, learned gates, two-label routers at the fixed `0.50` threshold plus optional validation-tuned diagnostics, disagreement selection & oracle diagnostics, matched-rate adoption, and conditional calibration / Brier audits on admitted turns). `replay_aggregate.json` stores unified pooled multi-seed break-even stats (`pooled_test_odds_and_lambda`, `pooled_val_agreements`, `validation_breakeven_ci`, `validation_check_error` using the pooled validation harm-to-repair ratio and the independent-turn 5%-error sample size `required_admitted_agreements_5pct`), pooled midpoint, Proposition 3, disagreement-selection, and calibration summaries (`midpoint_decomposition`, `breaking_condition_pooled`, `disagreement_selection_pooled`, `conditional_calibration_mean`, `policy_means` including unrounded five-seed mean learned-gate gain capture shares and two-label router retention ratios, `skip_high_margins_undone`), paired cluster-bootstrap 95% CIs for the policy and Appendix D contrasts (`skip_minus_ecra`, `skip_minus_full_gate`, `skip_minus_gamma_threshold`, W-F1, Macro-F1, and Bonferroni-adjusted intervals), and (on M3ED) exact two-sided sign-flip and sign tests across the 11 series.
 
 Gate and router results require the matching seed's OOF predictions. Use separate work directories for changes to the prompt, session split, or generator. Annotation generation resumes when the prompt fingerprint, generator path, and token limits match.
 
@@ -256,7 +258,7 @@ The `margin_quartiles` entry in `replay_aggregate.json` contains Figure 6 and Ta
 
 `agreement_skipping_by_emotion` gives the Table 17 per-gold-emotion repairs surrendered, harms avoided, harms leading to the configured confusable partner, and full-test class F1 changes with paired 95% cluster-bootstrap CIs (`delta_f1_ci95`), plus improved/significant emotion counts under `all_emotions`. The aggregate row uses the paired macro-F1 interval. `partner_flip_chance` gives the observed share of partner flips and the chance shares under uniform or test-class-frequency-weighted flips over the other labels. It reports the comparison over all avoided harms and over harms on emotions with a defined partner.
 
-`fusion_output_outcomes` gives the Appendix B repair and harm counts when fusion adopts the LLM label or outputs neither label. `third_label_fallback_minus_skip` gives the paired Table 3 comparison for returning the reference on remaining third-label outputs.
+`fusion_output_outcomes` gives the Appendix B repair and harm counts when fusion adopts the LLM label or outputs neither label. `third_label_fallback_minus_skip` gives the paired Table 13 comparison for returning the reference on remaining third-label outputs.
 
 ### Joint Degradation Sweep, Field Permutation, Cache Corruption, Causal Audit, Self-Consistency, and External Systems
 
@@ -334,7 +336,7 @@ done
 python -m ecra replay --config configs/iemocap.json --work outputs/iemocap --name ablations/corrupt30
 ```
 
-For `eval-external` (Tables 10 and 15–16), place per-seed `test_predictions.jsonl` files under `<work>/<name>/<seed>/`. Each line contains `vid`, `label`, `reference_prediction`, `prediction`, and `llm_label`. Optional fields include `valid`, `series`, and a score such as `confidence` for reliability-filter replay. Provide matching `val_predictions.jsonl` to compute the Table 10 accuracy forecast from validation rates. The report also includes the observed accuracy change and paired W-F1 interval. All multi-seed break-even ceilings use pooled counts.
+For `eval-external` (Tables 8, 10, and 15–16), place per-seed `test_predictions.jsonl` files under `<work>/<name>/<seed>/`. Each line contains `vid`, `label`, `reference_prediction`, `prediction`, and `llm_label`. Optional fields include `valid`, `series`, and a score such as `confidence` for reliability-filter replay. Provide matching `val_predictions.jsonl` to compute the Table 10 accuracy forecast from validation rates. The report also includes the observed accuracy change and paired W-F1 interval. All multi-seed break-even ceilings use pooled counts.
 
 To elicit the Appendix F labels for MKFM+ACS, export the existing predictions with `context`, `utterance`, and `acs_text` in each JSONL row. Run the command for each prediction file, writing its annotated output to the validation or test file expected by `eval-external` (pass `--append-label-to-acs` to also generate `acs_text_with_label` for the Appendix E `Label in the text` control).
 
@@ -380,6 +382,13 @@ python -m ecra replay-annotation-sets --config configs/iemocap.json --work outpu
 
 Repeat these two commands with `configs/meld.json` and `outputs/meld`. `annotation_sets/annotation_stability.json` includes each sampled set and the mean and lowest point estimates across the five sets. `same_label_pct` compares labels on test turns valid in both the sampled and greedy caches. `share_rise_pp` compares the admitted and all-valid consensus-breaking shares on `ablations/all_records_xi`. `skip_gain_wf1` compares disagreement-only and ordinary fusion on `runs`. Both effects include paired dialogue-bootstrap 95% intervals for each set.
 
+For Table 25, replay both the unfiltered checkpoints (`ablations/all_records_xi`) and the standard SDT + ECRA checkpoints (`runs`) with ECRA's filter lifted at inference so blocked valid turns read the cache in their proposal and take the learned step $\tau_i \xi_i$. Holding turns and proposals fixed, `step_replay.json` reports separate agreement harm rates $q_=$ on admitted and blocked turns alongside admitted-turn repairs $B$, harms $H$, and full-test W-F1 for `Learned`, `Constant (mean)`, and `Permuted across` (100 permutations per checkpoint).
+
+```bash
+python -m ecra replay-step-table --config configs/iemocap.json --work outputs/iemocap --device cuda:0
+python -m ecra replay-step-table --config configs/meld.json --work outputs/meld --device cuda:0
+```
+
 ## 8. Reproducing Results
 
 ### End-to-End Scripts
@@ -403,7 +412,7 @@ DATASET=m3ed    bash scripts/run_replay.sh
 
 | Paper Artifact | Primary Command / Script |
 |---|---|
-| Tables 1, 4–6 and 8, Figures 1, 5 and 7 (filter replay, retrained safeguards, repair and harm rates, veto oracle, and step permutations) | `scripts/run_ablations.sh`, `self-consistency`, `filter-replay --name ablations/all_records_xi`, `replay`, `summarize-safeguards`, and `compare-filter-gaps` |
+| Tables 1, 4–6 and 8, Figures 1, 5 and 7 (filter replay, retrained safeguards, repair and harm rates, veto oracle, and step permutations) | `scripts/run_ablations.sh`, `self-consistency`, `filter-replay --name ablations/all_records_xi`, `replay`, `summarize-safeguards`, `compare-filter-gaps`, and `eval-external` (MKFM+ACS confidence filter) |
 | Table 7, Figure 3 (multi-LLM sweep and per-run counts on Base + ECRA) | `run_main.sh` with `--set 'backbone="base"'` and `GENERATOR=<model_path>`, followed by `compare-llms` |
 | Tables 2–3, 9, 12–14 and 17, Figure 6 (break-even, matched policies, quartiles, gates, routers, and per-emotion CIs) | `bash scripts/run_main.sh` (`replay_summary.json`, `replay_aggregate.json`) |
 | Tables 10–11, Figures 4 and 8 (degradation, validation risk, and reruns) | `sweep`, `sweep --recompute-mode checkpoint`, `summarize-degradation`, `compare-break-even`, `asr-replay`, and `eval-external` for MKFM |
@@ -415,6 +424,7 @@ DATASET=m3ed    bash scripts/run_replay.sh
 | Tables 19–21 (reliability routes, calibration, and cost) | `replay-reliability-routes`, `replay`, and `benchmark-cost` |
 | Tables 22–23 (proposal sources and stability across annotation sets) | `replay-proposal-sources`, `sample-annotation-sets`, and `replay-annotation-sets` |
 | Table 24 (harm-rate gap decomposition, Eq. 13) | `filter-replay --name ablations/all_records_xi` for each corpus |
+| Table 25 (step replays with separate admitted/blocked $q_=$ on unfiltered SDT and lifted SDT + ECRA) | `replay-step-table` (`step_replay.json`) |
 
 The held-out IEMOCAP script creates a separate work directory per session, rebuilds the splits and annotations, and trains ECRA and a standalone SDT for each seed. For Figure 9(a), it replays skipping agreements and skipping the largest reference margins on the same checkpoints at equal coverage for Sessions 1–4. The standalone SDT comparison uses all five sessions. With existing predictions in `<work>/SesXX/{runs,base_runs}/<seed>/test_predictions.jsonl`, run `python -m ecra summarize-heldout --config configs/iemocap.json --work <work>` directly.
 

@@ -18,6 +18,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from ecra.cache import read_jsonl
+from ecra.cli import _attach_self_consistency
 from ecra.consensus import alternative_filters_replay, filter_replay_analysis
 
 
@@ -31,13 +32,23 @@ def main():
     parser.add_argument("--delta-rho", type=float, default=0.60)
     parser.add_argument("--bootstrap-draws", type=int, default=10000)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--self-consistency-file")
+    parser.add_argument("--cache-file")
     parser.add_argument("--include-alternative-filters", action="store_true")
     parser.add_argument("--output")
     args = parser.parse_args()
-    paths = sorted(Path(args.run_dir).glob("*/test_predictions.jsonl"))
+    run_dir = Path(args.run_dir)
+    paths = sorted(run_dir.glob("*/test_predictions.jsonl"))
     if not paths:
         raise FileNotFoundError(f"no <seed>/test_predictions.jsonl under {args.run_dir}")
     runs = [read_jsonl(p) for p in paths]
+    work_dir = run_dir.parents[1] if run_dir.parent.name == "ablations" else run_dir.parent
+    runs = _attach_self_consistency(
+        runs,
+        work_dir,
+        sc_file=args.self_consistency_file,
+        cache_file=args.cache_file,
+    )
     report = filter_replay_analysis(
         runs,
         delta_gamma=args.delta_gamma,

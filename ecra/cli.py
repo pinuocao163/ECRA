@@ -62,9 +62,11 @@ from .consensus import (
     recognizer_degradation_sweep,
     replay_policies,
     series_exact_tests,
+    step_replay_summary,
     validation_breakeven_ci,
     validation_check_error_bound,
     validation_policy_risk,
+    validation_required_agreements,
     validate_cluster_ids,
 )
 from .data import (
@@ -73,6 +75,7 @@ from .data import (
 )
 from .engine import (
     classification_metrics,
+    collect_lifted_filter_predictions,
     collect_predictions,
     evaluate,
     evaluate_appraisal_hint_permutation,
@@ -151,7 +154,7 @@ def command_prompts(args, config):
     _write_prompts(
         features, splits, config, args.work,
         prompt_variant=getattr(args, "prompt_variant", "original"),
-        bank_half=getattr(args, "bank_half", "all"),
+        bank_half=getattr(args, "bank_half", None) or "all",
     )
 
 
@@ -197,7 +200,7 @@ def command_recompute_support(args, config):
     features = prepare_m3ed_visual(features, splits["train"], config)
     work = Path(args.work)
     cache_path = work / (getattr(args, "cache_file", None) or "cache.jsonl")
-    bank_half = getattr(args, "bank_half", "second")
+    bank_half = getattr(args, "bank_half", None) or "second"
     bank_vids = _select_bank_vids(splits, config, bank_half=bank_half)
     retrieval = DualCueRetrieval(features, bank_vids, config)
     updated = recompute_support_with_bank(read_jsonl(cache_path), retrieval)
@@ -238,6 +241,7 @@ def command_self_consistency(args, config):
         n_samples=args.sc_samples,
         temperature=args.sc_temperature,
         cache_file=getattr(args, "cache_file", None) or "cache.jsonl",
+        seed=getattr(args, "sample_seed", None),
     )
     print(f"computed self-consistency for {len(sc_map)} turn(s)")
 
@@ -1154,9 +1158,18 @@ def command_replay(args, config):
         theta_val = (
             float(pooled_val_ag["total_harms"] / tot_val_inf) if tot_val_inf > 0 else 0.5
         )
+        val_change_rate = (
+            float(tot_val_inf / pooled_val_ag["total_count"])
+            if pooled_val_ag["total_count"] > 0
+            else 0.0
+        )
+        req_5pct = validation_required_agreements(val_change_rate, theta_val, max_error=0.05)
         agg["validation_check_error"] = dict(
             n_informative_per_run=n_val_inf,
             theta_val=theta_val,
+            change_rate=val_change_rate,
+            required_admitted_agreements_5pct=req_5pct["required_agreements"],
+            required_admitted_agreements_5pct_error_prob=req_5pct["error_prob"],
             **validation_check_error_bound(n_val_inf, theta_val),
         )
         agg["validation_breakeven_ci"] = validation_breakeven_ci(
@@ -1244,6 +1257,7 @@ def command_filter_replay(args, config):
         cluster_key=cluster_key,
         draws=args.bootstrap_draws,
         seed=config["seeds"][0],
+        step_permutations=getattr(args, "step_permutations", 100),
     )
     out_path = Path(args.output) if getattr(args, "output", None) else directory / "filter_replay.json"
     out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -1343,6 +1357,54 @@ def command_replay_proposal_sources(args, config):
     report = dict(dataset=config["dataset"], seeds=seeds, training_field_means_by_seed=means, comparisons=comparisons)
     output.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(f"wrote proposal source comparisons to {output}")
+
+
+def command_replay_step_table(args, config):
+    """Table 25: step replays with separate admitted/blocked q_= on unfiltered SDT and lifted SDT + ECRA."""
+    work = Path(args.work)
+    unfiltered_dir = work / "ablations/all_records_xi"
+    ecra_dir = work / (args.name or "runs")
+    splits = read_splits(work)
+    features = prepare_m3ed_visual(load_features(config["features"]), splits["train"], config)
+    cache = load_cache(work / (args.cache_file or "cache.jsonl"), features, config, splits=splits)
+    seeds = args.seeds or config["seeds"]
+    cluster_key = args.cluster_key or config["cluster_key"]
+    step_permutations = getattr(args, "step_permutations", 100)
+    unfiltered_runs, ecra_lifted_runs = [], []
+    for seed in seeds:
+        for checkpoint, unfiltered, bucket in (
+            (unfiltered_dir / str(seed) / "best.pt", True, unfiltered_runs),
+            (ecra_dir / str(seed) / "best.pt", False, ecra_lifted_runs),
+        ):
+            model, cfg = _load_sdt_audit_model(checkpoint, config, args.device, unfiltered=unfiltered)
+            bucket.append(
+                collect_lifted_filter_predictions(
+                    model, features, splits["test"], cfg, cache, args.device
+                )
+            )
+            del model
+            if torch.device(args.device).type == "cuda":
+                torch.cuda.empty_cache()
+
+    options = dict(
+        delta_gamma=config["confidence_threshold"],
+        delta_rho=config["support_threshold"],
+        cluster_key=cluster_key,
+        draws=args.bootstrap_draws,
+        seed=config["seeds"][0],
+        step_permutations=step_permutations,
+    )
+    report = dict(
+        dataset=config["dataset"],
+        seeds=seeds,
+        cluster_key=cluster_key,
+        sdt_all_turns=step_replay_summary(unfiltered_runs, **options),
+        sdt_ecra_lifted=step_replay_summary(ecra_lifted_runs, **options),
+    )
+    output = Path(args.output) if args.output else work / "step_replay.json"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(f"wrote Table 25 step replays to {output}")
 
 
 def command_sample_annotation_sets(args, config):
@@ -1920,10 +1982,17 @@ def command_summarize_degradation(args, config):
             )
         for corpus, report in mkfm.items():
             gain = report["skip_minus_default_ci"]
+            val_ag = report.get("val_pooled_agreements")
+            val_p_star = val_ag["ceiling"] if val_ag is not None else None
             deployment.setdefault(corpus, {})["MKFM+ACS"] = dict(
-                p=report["agree_ref_acc_pct"], p_star_pct=report["agree_ceiling_pct"],
-                val_pred_delta_acc=report["forecast_delta_acc"], obs_delta_acc=report["observed_delta_acc"],
-                obs_delta_wf1=report["delta_wf1"], obs_delta_wf1_ci95=[gain["ci_low"], gain["ci_high"]],
+                p=report["agree_ref_acc_pct"],
+                p_star_pct=val_p_star if val_p_star is not None else report["agree_ceiling_pct"],
+                val_p_star_pct=val_p_star,
+                test_p_star_pct=report["agree_ceiling_pct"],
+                val_pred_delta_acc=report["forecast_delta_acc"],
+                obs_delta_acc=report["observed_delta_acc"],
+                obs_delta_wf1=report["delta_wf1"],
+                obs_delta_wf1_ci95=[gain["ci_low"], gain["ci_high"]],
             )
         result["deployment"] = deployment
     output = Path(args.output) if args.output else Path(args.work) / "degradation_summary.json"
@@ -1985,7 +2054,7 @@ def command_compare_llms(args, config):
 
 
 def command_summarize_safeguards(args, config):
-    """Summarize the retrained safeguards in Table 6 and Appendix B."""
+    """Summarize the retrained safeguards in Table 4 and Appendix B."""
     work = Path(args.work)
     entries = [f"unfiltered={work / 'ablations/all_records_xi'}",
                f"ecra={work / (args.name or 'runs')}"]
@@ -2043,16 +2112,16 @@ def command_summarize_safeguards(args, config):
             disagree=float(100.0 * (1.0 - entry["disagree"]["harms"] / unf["disagree"]["harms"])) if unf["disagree"]["harms"] > 0 else 0.0,
         )
     report = dict(seeds=seeds, separately_trained=summary)
-    table7 = matched_retraining_harm_rates(
+    matched_retraining = matched_retraining_harm_rates(
         matched["unfiltered"], matched["ecra"],
         delta_gamma=config["confidence_threshold"], delta_rho=config["support_threshold"],
         cluster_key=getattr(args, "cluster_key", None) or config.get("cluster_key", "vid"),
         draws=getattr(args, "bootstrap_draws", 10000), seed=config["seeds"][0],
     )
-    report["matched_retraining"] = table7
+    report["matched_retraining"] = matched_retraining
     report["retraining_vs_filter_replay"] = {}
     for group in ("agree", "disagree"):
-        replay_stats = table7["replay_admitted"][group]
+        replay_stats = matched_retraining["replay_admitted"][group]
         replay_q = replay_stats["harm_rate"] if replay_stats["total_ref_ok"] else None
         ecra_stats = summary["ecra"][group]
         ecra_q = ecra_stats["harm_rate"] if ecra_stats["total_ref_ok"] else None
@@ -2114,7 +2183,7 @@ def command_compare_baselines(args, config):
 
 
 def command_summarize_heldout(args, config):
-    """IEMOCAP held-out sessions and matched-coverage controls (Figure 5a)."""
+    """IEMOCAP held-out sessions and matched-coverage controls (Figure 9a)."""
     if config["dataset"] != "IEMOCAP":
         raise ValueError("summarize-heldout requires the IEMOCAP config")
     work = Path(args.work)
@@ -2346,6 +2415,7 @@ COMMANDS = {
     "filter-replay": command_filter_replay,
     "replay-reliability-routes": command_replay_reliability_routes,
     "replay-proposal-sources": command_replay_proposal_sources,
+    "replay-step-table": command_replay_step_table,
     "sample-annotation-sets": command_sample_annotation_sets,
     "replay-annotation-sets": command_replay_annotation_sets,
     "benchmark-cost": command_benchmark_cost,
@@ -2392,15 +2462,21 @@ def main():
     parser.add_argument("--bootstrap-draws", type=int, default=10000)
     parser.add_argument("--sc-samples", type=int, default=SELF_CONSISTENCY_SAMPLES)
     parser.add_argument("--sc-temperature", type=float, default=SELF_CONSISTENCY_TEMPERATURE)
-    parser.add_argument("--sample-seed", type=int, default=2026, help="generation seed for sample-annotation-sets")
+    parser.add_argument(
+        "--sample-seed",
+        type=int,
+        default=2026,
+        help="generation seed for sample-annotation-sets and self-consistency",
+    )
     parser.add_argument("--max-dialogues", type=int)
     parser.add_argument(
         "--prompt-variant", default="original", choices=["original", "no_av", "reordered"]
     )
     parser.add_argument(
-        "--bank-half", default="all", choices=["all", "first", "second"]
+        "--bank-half", default=None, choices=["all", "first", "second"]
     )
     parser.add_argument("--permutations", type=int, default=10)
+    parser.add_argument("--step-permutations", type=int, default=100)
     parser.add_argument(
         "--corruption-mode",
         default="evidence_label_only",

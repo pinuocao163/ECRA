@@ -244,10 +244,11 @@ def sample_self_consistency(
     top_p=SELF_CONSISTENCY_TOP_P,
     cache_file="cache.jsonl",
     splits=("test",),
+    seed=None,
 ):
     """Sample k stochastic annotations per turn and compute self-consistency vs. the cached label.
 
-    Matches Appendix B Table 10 ('Self-consistency: share of sampled annotations that repeat
+    Matches Appendix B Table 8 ('Self-consistency: share of sampled annotations that repeat
     the cached label'). Writes self_consistency.jsonl and updates cache_file with the score.
     """
     if temperature <= 0.0 or n_samples < 1:
@@ -281,43 +282,61 @@ def sample_self_consistency(
         tokenizer, model = load_generator(generator or config["generator"], device)
         batch_size = max(1, config["generation_batch_size"] // max(n_samples, 1))
         started = time.time()
-        with open(out_path, "a", encoding="utf-8") as handle:
-            for start in range(0, len(pending), batch_size):
-                items = pending[start : start + batch_size]
-                responses, _ = respond(
-                    tokenizer,
-                    model,
-                    items,
-                    config,
-                    device,
-                    do_sample=True,
-                    temperature=temperature,
-                    top_p=top_p,
-                    num_return_sequences=n_samples,
-                )
-                for idx, item in enumerate(items):
-                    key = (str(item["vid"]), int(item["turn_id"]))
-                    cached_label = cached_by_key[key]["label"]
-                    chunk = responses[idx * n_samples : (idx + 1) * n_samples]
-                    sc = compute_self_consistency_score(
-                        chunk, cached_label, labels, config["default_confidence"]
+        dev = torch.device(device)
+        cuda_devices = (
+            [dev.index if dev.index is not None else torch.cuda.current_device()]
+            if dev.type == "cuda"
+            else []
+        )
+        rng_ctx = torch.random.fork_rng(devices=cuda_devices) if seed is not None else None
+        if rng_ctx is not None:
+            rng_ctx.__enter__()
+        try:
+            with open(out_path, "a", encoding="utf-8") as handle:
+                for start in range(0, len(pending), batch_size):
+                    items = pending[start : start + batch_size]
+                    if seed is not None:
+                        torch.random.default_generator.manual_seed(int(seed) + start)
+                        if cuda_devices:
+                            with torch.cuda.device(cuda_devices[0]):
+                                torch.cuda.manual_seed(int(seed) + start)
+                    responses, _ = respond(
+                        tokenizer,
+                        model,
+                        items,
+                        config,
+                        device,
+                        do_sample=True,
+                        temperature=temperature,
+                        top_p=top_p,
+                        num_return_sequences=n_samples,
                     )
-                    entry = dict(
-                        vid=item["vid"],
-                        turn_id=item["turn_id"],
-                        split=item["split"],
-                        cached_label=cached_label,
-                        n_samples=int(n_samples),
-                        temperature=float(temperature),
-                        self_consistency=sc,
+                    for idx, item in enumerate(items):
+                        key = (str(item["vid"]), int(item["turn_id"]))
+                        cached_label = cached_by_key[key]["label"]
+                        chunk = responses[idx * n_samples : (idx + 1) * n_samples]
+                        sc = compute_self_consistency_score(
+                            chunk, cached_label, labels, config["default_confidence"]
+                        )
+                        entry = dict(
+                            vid=item["vid"],
+                            turn_id=item["turn_id"],
+                            split=item["split"],
+                            cached_label=cached_label,
+                            n_samples=int(n_samples),
+                            temperature=float(temperature),
+                            self_consistency=sc,
+                        )
+                        handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                    handle.flush()
+                    print(
+                        f"self-consistency {min(start + batch_size, len(pending))}/{len(pending)} "
+                        f"in {time.time() - started:.0f}s",
+                        flush=True,
                     )
-                    handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
-                handle.flush()
-                print(
-                    f"self-consistency {min(start + batch_size, len(pending))}/{len(pending)} "
-                    f"in {time.time() - started:.0f}s",
-                    flush=True,
-                )
+        finally:
+            if rng_ctx is not None:
+                rng_ctx.__exit__(None, None, None)
 
     sc_map = {
         (str(r["vid"]), int(r["turn_id"])): float(r["self_consistency"])

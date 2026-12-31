@@ -2422,7 +2422,17 @@ class PaperStrictAlignment(unittest.TestCase):
             "When Reliable LLM Annotations Lead to Harmful Fusion in Multimodal Emotion Recognition",
             readme,
         )
-        for token in ("filter-replay", "permute-fields", "recompute-support", "filter_intervals.py", "run_heldout.sh"):
+        for token in (
+            "filter-replay",
+            "permute-fields",
+            "recompute-support",
+            "filter_intervals.py",
+            "run_heldout.sh",
+            "replay-step-table",
+            "benchmark.py",
+            "Table 25",
+            "psutil",
+        ):
             self.assertIn(token, readme)
 
     def test_final_paper_metrics_and_shell_scripts(self):
@@ -2439,7 +2449,7 @@ class PaperStrictAlignment(unittest.TestCase):
         )
         from ecra.engine import evaluate_appraisal_hint_permutation
 
-        # 1. Appendix C exact validation check error probabilities using pooled validation ratios (Table 11: 16/19, 28/32, 57/67 -> 12.0/2.9/0.1%)
+        # 1. Appendix C exact validation check error probabilities using pooled validation ratios (Table 9: 16/19, 28/32, 57/67 -> 12.0/2.9/0.1%)
         self.assertAlmostEqual(100 * validation_check_error_bound(4, 16 / 19)["exact_prob"], 12.0, delta=0.05)
         self.assertAlmostEqual(100 * validation_check_error_bound(6, 28 / 32)["exact_prob"], 2.9, delta=0.05)
         self.assertAlmostEqual(100 * validation_check_error_bound(13, 57 / 67)["exact_prob"], 0.12, delta=0.02)
@@ -2478,8 +2488,8 @@ class PaperStrictAlignment(unittest.TestCase):
         self.assertIn("q1_q2_share_of_agree_net_loss_pct", pmq)
         self.assertIn("q1_q2_share_of_disagree_net_gain_pct", pmq)
 
-        # 5. command_replay exposes Table 14 skip_minus_full_gate, Appendix D skip_minus_gamma_threshold,
-        #    Table 16 per-emotion CIs, validation-only theta_val, and all pooled diagnostic summaries;
+        # 5. command_replay exposes Table 13 skip_minus_full_gate, Appendix D skip_minus_gamma_threshold,
+        #    Table 17 per-emotion CIs, validation-only theta_val, and all pooled diagnostic summaries;
         #    command_sweep exposes sign_correct, wrong_sign_levels, and max_validation_policy_risk
         cfg = small_config()
         va1 = self._make_rich_rows(40, seed=93)
@@ -2822,7 +2832,7 @@ class PaperStrictAlignment(unittest.TestCase):
         )
 
         # Build 5 validation seeds with sparse repairs: 3 seeds with 1 repair, 2 seeds with 0 repairs
-        # Per-seed average p* would be <= 60%, whereas pooled p* matches Table 11 (~88%)!
+        # Per-seed average p* would be <= 60%, whereas pooled p* matches Table 9 (~88%)!
         val_runs = []
         test_runs = []
         for s_idx in range(5):
@@ -3067,7 +3077,7 @@ class PaperStrictAlignment(unittest.TestCase):
         from ecra.engine import evaluate_checkpoint_degradation_sweep
         from ecra.generation import append_label_to_acs_text, generate_mkfm_labels
 
-        # 1. Table 16: per-emotion paired cluster-bootstrap 95% CIs
+        # 1. Table 17: per-emotion paired cluster-bootstrap 95% CIs
         r1 = self._make_rich_rows(60, seed=101)
         r2 = self._make_rich_rows(60, seed=102)
         by_em = agreement_skipping_by_emotion(
@@ -3080,7 +3090,7 @@ class PaperStrictAlignment(unittest.TestCase):
             self.assertLessEqual(ci[0], ci[1])
             self.assertIn("ci_excludes_zero", by_em["emotions"][lbl])
 
-        # 2. Table 13: margin quartiles expose total_count_per_run and share_of_admitted_pct
+        # 2. Table 12: margin quartiles expose total_count_per_run and share_of_admitted_pct
         cuts = [np.quantile([r["reference_margin"] for r in r1], [0.25, 0.50, 0.75]).tolist()] * 2
         pmq = pooled_margin_quartile_analysis([r1, r2], cuts, draws=50, seed=42, min_cell=1)
         self.assertAlmostEqual(sum(q["share_of_admitted_pct"] for q in pmq["quartiles"]), 100.0, places=6)
@@ -3120,7 +3130,7 @@ class PaperStrictAlignment(unittest.TestCase):
             agg2 = json.loads((work / "runs" / "replay_aggregate.json").read_text(encoding="utf-8"))
             self.assertEqual(agg1["validation_check_error"], agg2["validation_check_error"])
 
-        # 4. Appendix C & Table 12: checkpoint layer-rerun sweep returns validation_draws and validation_policy_risk
+        # 4. Appendix C & Tables 10-11: checkpoint layer-rerun sweep returns validation_draws and validation_policy_risk
         lengths = {f"d{i}": 5 for i in range(4)}
         features = synthetic_features(lengths)
         cache = {
@@ -3335,6 +3345,267 @@ class PaperStrictAlignment(unittest.TestCase):
                 cfg,
             )
             self.assertTrue(custom_ext.exists())
+
+    def test_table25_step_replay_and_strict_paper_fixes(self):
+        import argparse
+        import pickle
+        import subprocess
+        import sys
+        import tempfile
+        from unittest.mock import patch
+
+        from ecra.cache import write_jsonl
+        from ecra.cli import (
+            command_recompute_support,
+            command_replay_step_table,
+            command_summarize_degradation,
+        )
+        from ecra.consensus import (
+            alternative_filters_replay,
+            filter_replay_analysis,
+            step_replay_summary,
+            validation_required_agreements,
+        )
+        from ecra.data import make_loader
+        from ecra.engine import collect_lifted_filter_predictions, collect_predictions
+        from ecra.generation import sample_self_consistency
+
+        # 1. Table 25: lifting ECRA's filter keeps admitted turns identical and gives blocked turns eta = tau * xi
+        cfg = small_config()
+        cfg = dict(cfg, backbone="sdt", support_threshold=0.60, confidence_threshold=0.85)
+        lengths = {f"d{i}": 4 for i in range(6)}
+        features = synthetic_features(lengths)
+        splits = dict(train=["d0", "d1", "d2"], val=["d3"], test=["d4", "d5"])
+        # Build cache with half admitted (gamma=0.92, rho=0.80) and half blocked (gamma=0.60, rho=0.40)
+        cache_records = []
+        for split, vids in splits.items():
+            for vid in vids:
+                for t in range(lengths[vid]):
+                    high = (t % 2 == 0)
+                    lbl_idx = int(features["labels"][vid][t])
+                    cache_records.append(
+                        dict(
+                            vid=vid,
+                            turn_id=t,
+                            split=split,
+                            valid=True,
+                            label=LABEL_NAMES[lbl_idx if high else (lbl_idx + (t % 2)) % len(LABEL_NAMES)],
+                            confidence=0.92 if high else 0.60,
+                            appraisal=[0.4, 0.3, 0.2, 0.8],
+                            hints=[0.4, 0.3, 0.3],
+                            support=[0.8, 0.8, 0.8, 0.8] if high else [0.4, 0.4, 0.4, 0.4],
+                            cues=[0.12, 0.0, 0.0],
+                            examples=[],
+                        )
+                    )
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            feat_path = work / "features.pkl"
+            utt_ids = {vid: [f"{vid}_{t}" for t in range(n)] for vid, n in lengths.items()}
+            raw_tuple = (
+                utt_ids, features["speakers"], features["labels"],
+                features["text"], features["text"], features["text"],
+                features["text"], features["audio"], features["visual"],
+                features["sentences"], splits["train"] + splits["val"], splits["test"],
+            )
+            with open(feat_path, "wb") as handle:
+                pickle.dump(raw_tuple, handle)
+            cfg = dict(cfg, features=str(feat_path), seeds=[42])
+            (work / "splits.json").write_text(json.dumps(splits), encoding="utf-8")
+            write_jsonl(work / "cache.jsonl", cache_records)
+            from ecra.cache import load_cache
+            cache = load_cache(work / "cache.jsonl", features, cfg, splits=splits)
+
+            # Save both an SDT+ECRA checkpoint and an unfiltered SDT checkpoint
+            ecra_model = ECRA(cfg).eval()
+            unf_cfg = dict(cfg, use_admission=False, fusion_mode="no_trust_scaling")
+            unf_model = ECRA(unf_cfg).eval()
+
+            normal_rows = collect_predictions(ecra_model, make_loader(features, splits["test"], cfg, cache), "cpu")
+            lifted_rows = collect_lifted_filter_predictions(ecra_model, features, splits["test"], cfg, cache, "cpu")
+            self.assertEqual(len(normal_rows), len(lifted_rows))
+            saw_adm = saw_blk = False
+            for nr, lr in zip(normal_rows, lifted_rows):
+                self.assertEqual(nr["admitted"], lr["admitted"])
+                if nr["admitted"]:
+                    saw_adm = True
+                    self.assertAlmostEqual(nr["eta"], lr["eta"], places=6)
+                    self.assertTrue(np.allclose(nr["rel_logits"], lr["rel_logits"], atol=1e-6))
+                    self.assertTrue(np.allclose(nr["final_logits"], lr["final_logits"], atol=1e-6))
+                else:
+                    saw_blk = True
+                    self.assertEqual(nr["eta"], 0.0)
+                    self.assertAlmostEqual(lr["eta"], lr["tau"] * lr["xi"], places=6)
+                    self.assertGreater(lr["eta"], 0.0)
+            self.assertTrue(saw_adm and saw_blk)
+
+            # Save checkpoints and run command_replay_step_table end-to-end
+            for rel_dir, model_obj, m_cfg in (
+                ("runs/42", ecra_model, cfg),
+                ("ablations/all_records_xi/42", unf_model, unf_cfg),
+            ):
+                d = work / rel_dir
+                d.mkdir(parents=True)
+                torch.save(
+                    dict(state=model_obj.state_dict(), config=m_cfg, best={}, base_only=False, seed=42),
+                    d / "best.pt",
+                )
+            command_replay_step_table(
+                argparse.Namespace(
+                    work=directory, name="runs", cache_file=None, seeds=[42],
+                    device="cpu", cluster_key="vid", bootstrap_draws=40,
+                    step_permutations=5, output=None,
+                ),
+                cfg,
+            )
+            step_rep = json.loads((work / "step_replay.json").read_text(encoding="utf-8"))
+            for panel in ("sdt_all_turns", "sdt_ecra_lifted"):
+                self.assertIn(panel, step_rep)
+                for row_name in ("learned", "constant_mean", "permuted_across"):
+                    entry = step_rep[panel][row_name]
+                    for key in ("q_agree_admitted", "q_agree_blocked", "delta_q_agree", "B_admitted", "H_admitted", "weighted_f1"):
+                        self.assertIn(key, entry)
+
+            # 2. step_replay_summary agrees exactly with alternative_filters_replay & filter_replay_analysis
+            r1 = self._make_rich_rows(60, seed=131)
+            r2 = self._make_rich_rows(60, seed=132)
+            for rows in (r1, r2):
+                for i, r in enumerate(rows):
+                    r["rho"] = 0.75 if i % 2 == 0 else 0.45
+                    r["gamma"] = 0.90 if i % 2 == 0 else 0.70
+                    r["eta"] = 0.70 if i % 2 == 0 else 0.25
+                    z_b = np.asarray(r["base_logits"])
+                    z_r = np.asarray(r["rel_logits"])
+                    r["prediction"] = int(((1.0 - r["eta"]) * z_b + r["eta"] * z_r).argmax())
+            af = alternative_filters_replay([r1, r2], draws=50, seed=42, step_permutations=5)
+            sr = step_replay_summary([r1, r2], draws=50, seed=42, step_permutations=5)
+            fr = filter_replay_analysis([r1, r2], draws=50, seed=42)
+            self.assertAlmostEqual(sr["learned"]["q_agree_admitted"], af["ecra"]["q_agree_admitted"], places=9)
+            self.assertAlmostEqual(sr["learned"]["q_agree_blocked"], af["ecra"]["q_agree_blocked"], places=9)
+            self.assertAlmostEqual(sr["learned"]["delta_q_agree"], af["ecra"]["delta_q_agree"], places=9)
+            self.assertAlmostEqual(sr["constant_mean"]["delta_q_agree"], af["ecra_constant_step"]["delta_q_agree"], places=9)
+            self.assertAlmostEqual(sr["learned"]["B_admitted"], fr["per_run"]["admitted"]["B_total"], places=4)
+            self.assertAlmostEqual(sr["learned"]["H_admitted"], fr["per_run"]["admitted"]["H_total"], places=4)
+            self.assertAlmostEqual(sr["learned"]["weighted_f1"], fr["filter_and_skip"]["policies"]["admitted_fuse"]["weighted_f1"], places=6)
+
+            # 3. Filter replay exposes Figure 1(b) expected_q_diff & Table 5 random_expected baseline
+            self.assertAlmostEqual(fr["expected_q_diff"], fr["expected_q_admitted"] - fr["expected_q_blocked"], places=9)
+            re_exp = fr["per_run"]["random_expected"]
+            frac = re_exp["keep_fraction_of_valid"]
+            self.assertAlmostEqual(re_exp["B_total"], round(frac * fr["per_run"]["all"]["B_total"], 4), delta=1e-3)
+            self.assertAlmostEqual(re_exp["H_total"], round(frac * fr["per_run"]["all"]["H_total"], 4), delta=1e-3)
+            self.assertIn("repair_enrichment_vs_random", re_exp)
+            self.assertIn("harm_enrichment_vs_random", re_exp)
+
+            # 4. Appendix C validation sample size reproduces Table 9 (~270 admitted agreements: 267/221/266)
+            for p_ref, r_rate, q_rate, expected_m in (
+                (0.9756, 0.1579, 0.0210, 267),
+                (0.9590, 0.0741, 0.0222, 221),
+                (0.9296, 0.0490, 0.0212, 266),
+            ):
+                p_h = p_ref * q_rate
+                p_chg = p_h + (1.0 - p_ref) * r_rate
+                res_m = validation_required_agreements(p_chg, p_h / p_chg, max_error=0.05)
+                self.assertEqual(res_m["required_agreements"], expected_m)
+                self.assertLessEqual(res_m["error_prob"], 0.05)
+
+            # 5. command_recompute_support defaults bank_half to "second" when --bank-half is None
+            command_recompute_support(
+                argparse.Namespace(work=directory, cache_file=None, bank_half=None, output=None),
+                cfg,
+            )
+            self.assertTrue((work / "cache_support_second.jsonl").exists())
+
+            # 6. command_summarize_degradation uses validation p* (not test p*) for MKFM+ACS
+            deg_work = work / "deg"
+            for corpus in ("IEMOCAP", "MELD"):
+                cdir = deg_work / corpus / "runs"
+                cdir.mkdir(parents=True)
+                for fname, mode in (("crossover_sweep.json", "logit_gate_only"), ("crossover_layer_rerun.json", "checkpoint_full")):
+                    levels = [
+                        dict(level=f"L{i}", noise_scale=n, corruption_rate=r, p=95 - 5 * i,
+                             obs_delta_wf1=0.2 - 0.1 * i, val_pred_delta_acc=0.2 - 0.1 * i, obs_delta_acc=0.2 - 0.1 * i)
+                        for i, (n, r) in enumerate(zip([0, .5, 1, 1.5, 2], [0, .1, .2, .35, .5]), 1)
+                    ]
+                    (cdir / fname).write_text(
+                        json.dumps(dict(summary=dict(
+                            dataset=corpus, recompute_mode=mode, seeds=[42], perturbation_seeds=[2026],
+                            corruption_target="non_gold", val_ceiling_pct=88.2, levels=levels,
+                        ))),
+                        encoding="utf-8",
+                    )
+                (cdir / "external_consensus_summary.json").write_text(
+                    json.dumps(dict(
+                        dataset=corpus,
+                        agree_ref_acc_pct=87.4,
+                        agree_ceiling_pct=80.1,  # test p*
+                        val_pooled_agreements=dict(ceiling=72.7),  # validation p*
+                        forecast_delta_acc=0.69,
+                        observed_delta_acc=0.73,
+                        delta_wf1=0.71,
+                        skip_minus_default_ci=dict(ci_low=0.31, ci_high=1.12),
+                    )),
+                    encoding="utf-8",
+                )
+            command_summarize_degradation(
+                argparse.Namespace(
+                    work=str(deg_work),
+                    corpus_run=[f"IEMOCAP={deg_work / 'IEMOCAP' / 'runs'}", f"MELD={deg_work / 'MELD' / 'runs'}"],
+                    include_degradation_controls=False,
+                    asr_report=None,
+                    mkfm_report=[
+                        f"IEMOCAP={deg_work / 'IEMOCAP' / 'runs' / 'external_consensus_summary.json'}",
+                        f"MELD={deg_work / 'MELD' / 'runs' / 'external_consensus_summary.json'}",
+                    ],
+                    output=None,
+                ),
+                cfg,
+            )
+            deg_sum = json.loads((deg_work / "degradation_summary.json").read_text(encoding="utf-8"))
+            self.assertAlmostEqual(deg_sum["deployment"]["IEMOCAP"]["MKFM+ACS"]["p_star_pct"], 72.7, places=6)
+            self.assertAlmostEqual(deg_sum["deployment"]["IEMOCAP"]["MKFM+ACS"]["val_p_star_pct"], 72.7, places=6)
+            self.assertAlmostEqual(deg_sum["deployment"]["IEMOCAP"]["MKFM+ACS"]["test_p_star_pct"], 80.1, places=6)
+
+            # 7. scripts/filter_intervals.py attaches self_consistency.jsonl from work dir
+            fi_work = work / "fi"
+            fi_run = fi_work / "ablations" / "all_records_xi" / "42"
+            fi_run.mkdir(parents=True)
+            rows_no_sc = [{k: v for k, v in r.items() if k != "self_consistency"} for r in r1]
+            write_jsonl(fi_run / "test_predictions.jsonl", rows_no_sc)
+            write_jsonl(
+                fi_work / "self_consistency.jsonl",
+                [dict(vid=r["vid"], turn_id=r["turn_id"], self_consistency=0.8 if i % 2 == 0 else 0.4)
+                 for i, r in enumerate(rows_no_sc)],
+            )
+            fi_out = fi_work / "fi_report.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts" / "filter_intervals.py"),
+                    "--run-dir", str(fi_work / "ablations" / "all_records_xi"),
+                    "--bootstrap-draws", "30",
+                    "--include-alternative-filters",
+                    "--output", str(fi_out),
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            fi_rep = json.loads(fi_out.read_text(encoding="utf-8"))
+            self.assertIn("self_consistency", fi_rep["alternative_filters"])
+
+            # 8. sample_self_consistency supports deterministic seeding
+            sc_work = work / "sc"
+            sc_work.mkdir()
+            write_jsonl(sc_work / "prompts.jsonl", [dict(vid="d4", turn_id=0, split="test", messages=[])])
+            write_jsonl(sc_work / "cache.jsonl", [dict(vid="d4", turn_id=0, split="test", valid=True, label="happy")])
+            def _fake_respond(tok, mod, items, c, dev, **kw):
+                val = int(torch.randint(0, 2, (1,)).item())
+                return ['{"label": "happy"}' if val == 0 else '{"label": "sad"}'] * kw["num_return_sequences"], [False] * kw["num_return_sequences"]
+            with patch("ecra.generation.load_generator", return_value=(None, None)), \
+                 patch("ecra.generation.respond", side_effect=_fake_respond):
+                sc1 = sample_self_consistency(cfg, sc_work, "cpu", n_samples=3, seed=2026)
+                (sc_work / "self_consistency.jsonl").unlink()
+                sc2 = sample_self_consistency(cfg, sc_work, "cpu", n_samples=3, seed=2026)
+                self.assertEqual(sc1, sc2)
 
 
 if __name__ == "__main__":

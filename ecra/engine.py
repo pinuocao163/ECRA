@@ -734,6 +734,74 @@ def replay_proposal_sources(model, features, splits, config, cache, device):
 
 
 @torch.no_grad()
+def collect_lifted_filter_predictions(model, features, vids, config, cache, device):
+    """Collect test predictions with hard admission lifted at inference for Table 25.
+
+    For SDT + ECRA, lifting admission lets every valid turn (including blocked turns) read
+    the cache in its proposal and take step eta_i = tau_i * xi_i while leaving admitted turns
+    unchanged. For SDT trained on all valid turns, every valid turn keeps its learned step xi_i.
+    """
+    if (
+        model.base_only
+        or model.fusion_mode not in ("ecra", "no_trust_scaling")
+        or model.skip_agreements
+        or model.consensus_preserving
+        or not model.use_residual
+        or not model.use_support
+        or not model.use_confidence
+        or model.trust_mode != "default"
+    ):
+        raise ValueError("Table 25 requires SDT + ECRA or unfiltered SDT checkpoints with residual updates")
+    model.eval()
+    rows = []
+    for batch in make_loader(features, vids, config, cache):
+        batch = move_batch(batch, device)
+        states, stacked, _, h_base, _ = model.encode_with_aux(batch)
+        base_logits = model.classifier(h_base)
+        fused = model.fuse_from_encoded(
+            states,
+            stacked,
+            h_base,
+            base_logits,
+            batch["cognitive"],
+            batch["valid"],
+            admitted_override=batch["valid"],
+        )
+        orig_admitted, _ = model.admit(fused["rho"], fused["gamma"], batch["valid"])
+        top = base_logits.topk(2, dim=-1).values
+        margin = top[..., 0] - top[..., 1]
+        base_pred = base_logits.argmax(dim=-1)
+        final_logits = fused["logits"]
+        rel_logits = fused["rel_logits"]
+        for index, turn in batch["mask"].nonzero(as_tuple=False).tolist():
+            llm_label = int(fused["fields"]["prior"][index, turn].argmax())
+            rows.append(
+                dict(
+                    vid=batch["vid"][index],
+                    series=batch["series"][index],
+                    turn_id=turn,
+                    label=int(batch["label"][index, turn]),
+                    prediction=int(final_logits[index, turn].argmax()),
+                    reference_prediction=int(base_pred[index, turn]),
+                    reference_margin=float(margin[index, turn]),
+                    base_logits=base_logits[index, turn].tolist(),
+                    rel_logits=rel_logits[index, turn].tolist(),
+                    final_logits=final_logits[index, turn].tolist(),
+                    valid=bool(batch["valid"][index, turn]),
+                    llm_label=llm_label,
+                    agreement=(int(base_pred[index, turn]) == llm_label),
+                    gamma=float(fused["fields"]["gamma"][index, turn]),
+                    rho=float(fused["rho"][index, turn]),
+                    tau=float(fused["tau"][index, turn]),
+                    admitted=bool(orig_admitted[index, turn]),
+                    eta=float(fused["eta"][index, turn]),
+                    xi=float(fused["xi"][index, turn]),
+                )
+            )
+    return rows
+
+
+@torch.no_grad()
 def evaluate_checkpoint_degradation_sweep(
     model,
     features,
